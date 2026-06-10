@@ -1,0 +1,8 @@
+[package]
+name = "scorer-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+scorer-proto = { path = "../scorer-proto" }
