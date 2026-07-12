@@ -148,7 +148,11 @@ pub fn checkpoint(
         .expect("checkpoint dir has a parent")
         .to_path_buf();
     fs::create_dir_all(&parent).map_err(io_err(&parent))?;
-    let tmp_dir = parent.join(format!("{checkpoint_id}.tmp"));
+    // '#' is outside the valid checkpoint-id charset ([A-Za-z0-9._-]), so
+    // this name can never collide with a real checkpoint (adversarial-review
+    // finding 4: a checkpoint literally named "X.tmp" used to be deleted by
+    // a later checkpoint of "X").
+    let tmp_dir = parent.join(format!("#tmp#{checkpoint_id}"));
     if tmp_dir.exists() {
         fs::remove_dir_all(&tmp_dir).map_err(io_err(&tmp_dir))?;
     }
@@ -198,11 +202,24 @@ pub fn checkpoint(
         f.write_all(bytes).map_err(io_err(&p))?;
         f.sync_all().map_err(io_err(&p))?;
     }
-    // fsync dir, atomic rename (overwrite = idempotent same-id checkpoint)
-    if final_dir.exists() {
-        fs::remove_dir_all(&final_dir).map_err(io_err(&final_dir))?;
+    // fsync tmp dir, then swap into place. Same-id overwrite must stay
+    // crash-safe: never a window where the id has NO directory
+    // (adversarial-review finding 6) — move the old dir aside, rename tmp
+    // in, then delete the aside copy.
+    if let Ok(d) = fs::File::open(&tmp_dir) {
+        let _ = d.sync_all();
     }
-    fs::rename(&tmp_dir, &final_dir).map_err(io_err(&final_dir))?;
+    if final_dir.exists() {
+        let aside = parent.join(format!("#old#{checkpoint_id}"));
+        if aside.exists() {
+            fs::remove_dir_all(&aside).map_err(io_err(&aside))?;
+        }
+        fs::rename(&final_dir, &aside).map_err(io_err(&final_dir))?;
+        fs::rename(&tmp_dir, &final_dir).map_err(io_err(&final_dir))?;
+        let _ = fs::remove_dir_all(&aside);
+    } else {
+        fs::rename(&tmp_dir, &final_dir).map_err(io_err(&final_dir))?;
+    }
     if let Ok(d) = fs::File::open(&parent) {
         let _ = d.sync_all();
     }
@@ -251,6 +268,19 @@ pub fn restore(
     h.update(&manifest_bytes);
     let mut file_contents: Vec<(String, Vec<u8>)> = Vec::new();
     for f in &manifest.files {
+        // defense in depth: manifests are service-authored, but never join
+        // a path component that could escape the checkpoint dir
+        // (adversarial-review finding 7)
+        if f.name.is_empty()
+            || f.name.contains('/')
+            || f.name.contains('\\')
+            || f.name.contains("..")
+        {
+            return Err(ArchiveError::BadFormat(format!(
+                "manifest file name {:?} is not a plain file name",
+                f.name
+            )));
+        }
         let p = dir.join(&f.name);
         let bytes = fs::read(&p).map_err(io_err(&p))?;
         if hex(blake3::hash(&bytes).as_bytes()) != f.blake3 {
@@ -297,7 +327,7 @@ pub fn restore(
     count.seen = ser.seen.into_iter().collect();
     count.total_visits = ser.total_visits;
     let mut window = ser.window;
-    window.rebuild_index();
+    window.rebuild_index().map_err(ArchiveError::BadFormat)?;
 
     let archives = Archives {
         bound_map_hash: ser.bound_map_hash,
@@ -316,7 +346,10 @@ pub fn restore(
 }
 
 /// Retention: keep the newest `keep` checkpoint dirs per experiment (by
-/// modification time), never deleting `protect` (the last restored id).
+/// modification time), never deleting the last restored id NOR anything
+/// newer than it (ARCHITECTURE §8.2: "never delete one newer than the last
+/// successful restore" — spec-audit finding 7). Orphaned `#tmp#`/`#old#`
+/// work dirs from crashes are always cleaned up.
 pub fn prune_checkpoints(
     data_dir: &Path,
     experiment_id: &str,
@@ -327,22 +360,32 @@ pub fn prune_checkpoints(
     let Ok(entries) = fs::read_dir(&dir) else {
         return Ok(());
     };
-    let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = entries
-        .flatten()
-        .filter(|e| e.path().is_dir() && !e.path().extension().is_some_and(|x| x == "tmp"))
-        .filter_map(|e| {
-            e.metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .map(|t| (t, e.path()))
-        })
-        .collect();
+    let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("#tmp#") || name.starts_with("#old#") {
+            let _ = fs::remove_dir_all(&p); // crash orphan
+            continue;
+        }
+        if let Some(t) = e.metadata().ok().and_then(|m| m.modified().ok()) {
+            dirs.push((t, p));
+        }
+    }
     dirs.sort_by_key(|(t, _)| *t);
+    let protect_mtime: Option<std::time::SystemTime> = protect.and_then(|name| {
+        dirs.iter()
+            .find(|(_, p)| p.file_name().is_some_and(|n| n == name))
+            .map(|(t, _)| *t)
+    });
     let excess = dirs.len().saturating_sub(keep);
-    for (_, p) in dirs.into_iter().take(excess) {
-        if let Some(protected) = protect {
-            if p.file_name().is_some_and(|n| n == protected) {
-                continue;
+    for (t, p) in dirs.into_iter().take(excess) {
+        if let Some(pm) = protect_mtime {
+            if t >= pm {
+                continue; // the restore point and everything newer survive
             }
         }
         let _ = fs::remove_dir_all(&p);

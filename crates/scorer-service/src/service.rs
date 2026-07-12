@@ -109,6 +109,22 @@ fn check_framebuffer(input: &pb::StateInput, frame: Option<&FrameSpec>) -> Optio
         ));
     }
     if let Framebuffer::FbLz4(data) = fb {
+        // `uncompressed_len` sizes the output allocation up front: bound it
+        // by the registered frame geometry (with a hard cap) or a single
+        // request could force repeated multi-GiB allocations
+        // (adversarial-review finding 3).
+        const HARD_CAP: u64 = 64 * 1024 * 1024;
+        let expected = (spec.stride as u64).saturating_mul(spec.height as u64);
+        let max_len = expected.clamp(1, HARD_CAP);
+        if meta.uncompressed_len as u64 > max_len {
+            return Some(item_error(
+                pb::ItemErrorKind::FbMetaMismatch,
+                format!(
+                    "uncompressed_len {} exceeds registered frame size {} (stride*height)",
+                    meta.uncompressed_len, expected
+                ),
+            ));
+        }
         match lz4_flex::block::decompress(data, meta.uncompressed_len as usize) {
             Ok(_) => {}
             Err(e) => {
@@ -294,9 +310,22 @@ impl StateScorer for ScorerService {
             (scored, state.archives.seq)
         };
 
-        // ---- commit phase: write lock, inserts in item order, seq++ -------
-        let archive_seq = if score_only {
-            epoch_seq
+        // ---- commit phase -------------------------------------------------
+        // Commit (inserts in item order + seq++), response construction, and
+        // the dedup-window record all happen inside ONE write-lock critical
+        // section: a concurrent retry of the same client_batch_id must
+        // either see the recorded response (and replay it) or lose the race
+        // entirely — a gap between commit and record would let it
+        // double-apply the archive mutation (adversarial-review finding 1).
+        let response = if score_only {
+            pb::ScoreBatchResponse {
+                client_batch_id: req.client_batch_id.clone(),
+                archive_seq: epoch_seq,
+                results: results
+                    .iter_mut()
+                    .map(|s| std::mem::take(&mut s.result))
+                    .collect(),
+            }
         } else {
             let mut state = ctx.state.write();
             // a concurrent retry of the same id may have landed between the
@@ -316,26 +345,26 @@ impl StateScorer for ScorerService {
                     state.archives.count.commit_scored(hash, *key);
                 }
             }
+            // seq counts APPLIED batches — including batches whose items all
+            // errored (they consumed a client_batch_id and were recorded in
+            // the dedup window; pinned by test all_error_batch_still_applies)
             state.archives.seq += 1;
-            state.archives.seq
+            let response = pb::ScoreBatchResponse {
+                client_batch_id: req.client_batch_id.clone(),
+                archive_seq: state.archives.seq,
+                results: results
+                    .iter_mut()
+                    .map(|s| std::mem::take(&mut s.result))
+                    .collect(),
+            };
+            if !req.client_batch_id.is_empty() {
+                state
+                    .archives
+                    .recent_batches
+                    .record(req.client_batch_id.clone(), response.encode_to_vec());
+            }
+            response
         };
-
-        let response = pb::ScoreBatchResponse {
-            client_batch_id: req.client_batch_id.clone(),
-            archive_seq,
-            results: results
-                .iter_mut()
-                .map(|s| std::mem::take(&mut s.result))
-                .collect(),
-        };
-
-        if !score_only && !req.client_batch_id.is_empty() {
-            let mut state = ctx.state.write();
-            state
-                .archives
-                .recent_batches
-                .record(req.client_batch_id.clone(), response.encode_to_vec());
-        }
 
         // ---- stats ---------------------------------------------------------
         ctx.stats
@@ -408,19 +437,44 @@ impl StateScorer for ScorerService {
 
         if let Some(existing) = &state.feature_map {
             let identical = existing.map_hash == map.map_hash && existing.layout == map.layout;
-            if identical && !req.rebin {
-                // idempotent reload: no-op success
+            if identical {
+                // idempotent reload: no-op success. This also covers
+                // rebin=true with a byte-identical artifact — a real re-bin
+                // requires a NEW map version; same-hash must never drop the
+                // cell archive (spec-audit finding 9).
             } else if state.archives.is_empty() {
                 state.archives.bound_map_hash = map.map_hash;
                 state.archives.count.rebin(map.map_hash); // fresh empty bind
                 state.feature_map = Some(map.clone());
                 state.program = None; // must be (re)loaded against the new map
             } else if req.rebin {
-                // re-bin rule (API.md §1.2): discretize-only revision —
-                // stable layout must be unchanged
+                // re-bin rule (API.md §1.2): the revision may change ONLY
+                // discretize parameters and meta.version. The stable-layout
+                // hash covers stable fields; additionally require the full
+                // field list unchanged in everything except discretize —
+                // otherwise volatile-field insertion would shift FieldIds
+                // under the kept program bytecode (spec-audit finding 9).
                 if existing.stable_layout_hash != map.stable_layout_hash {
                     return Err(Status::failed_precondition(
                         "rebin=true load must not change the stable layout (a re-bin may change binning, never hash identity)",
+                    ));
+                }
+                let fields_match = existing.fields.len() == map.fields.len()
+                    && existing.fields.iter().zip(map.fields.iter()).all(|(a, b)| {
+                        a.name == b.name
+                            && a.region == b.region
+                            && a.region_offset == b.region_offset
+                            && a.ty == b.ty
+                            && a.stability == b.stability
+                    });
+                if !fields_match {
+                    return Err(Status::failed_precondition(
+                        "rebin=true load may change only discretize parameters and meta.version; the field list (names, offsets, types, stability) must be unchanged",
+                    ));
+                }
+                if existing.layout != map.layout {
+                    return Err(Status::failed_precondition(
+                        "compiled layout must not change across a re-bin while archives are non-empty",
                     ));
                 }
                 tracing::warn!(
@@ -431,8 +485,8 @@ impl StateScorer for ScorerService {
                 state.archives.count.rebin(map.map_hash);
                 state.archives.bound_map_hash = map.map_hash;
                 state.feature_map = Some(map.clone());
-                // program keeps working: field ids are unchanged by a
-                // discretize-only revision
+                // program keeps working: FieldIds are unchanged (enforced
+                // just above)
             } else if existing.map_hash != map.map_hash {
                 return Err(Status::failed_precondition(format!(
                     "archive bound to feature_map_hash blake3:{}, got blake3:{}",
@@ -530,13 +584,18 @@ impl StateScorer for ScorerService {
                 "artifacts must be loaded before checkpointing",
             ));
         }
-        let info = scorer_archive::checkpoint(
-            &self.config.data_dir,
-            &req.experiment_id,
-            &req.checkpoint_id,
-            &state.archives,
-            self.clock.as_ref(),
-        )
+        // fsync-heavy blocking I/O: block_in_place keeps the tokio worker
+        // thread usable by others while the (intentional) per-experiment
+        // write-lock fence holds (adversarial-review finding 11)
+        let info = tokio::task::block_in_place(|| {
+            scorer_archive::checkpoint(
+                &self.config.data_dir,
+                &req.experiment_id,
+                &req.checkpoint_id,
+                &state.archives,
+                self.clock.as_ref(),
+            )
+        })
         .map_err(map_archive_err)?;
         let protect = state.last_restored.clone();
         drop(state);
@@ -571,13 +630,20 @@ impl StateScorer for ScorerService {
                 "artifacts must be loaded before restore",
             ));
         };
-        let (archives, info) = scorer_archive::restore(
-            &self.config.data_dir,
-            &req.experiment_id,
-            &req.checkpoint_id,
-            &req.archive_ref,
-        )
+        let (mut archives, info) = tokio::task::block_in_place(|| {
+            scorer_archive::restore(
+                &self.config.data_dir,
+                &req.experiment_id,
+                &req.checkpoint_id,
+                &req.archive_ref,
+            )
+        })
         .map_err(map_archive_err)?;
+        // the serialized window capacity must not override config
+        // (adversarial-review finding 8)
+        archives
+            .recent_batches
+            .set_capacity(self.config.batch_dedup_window);
         // bound hashes must match the currently loaded artifacts; mismatch
         // ⇒ FAILED_PRECONDITION and NOTHING is loaded (INTEGRATION §3.2)
         if info.bound_feature_map_hash != map.map_hash

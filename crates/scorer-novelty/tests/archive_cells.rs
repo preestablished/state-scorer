@@ -358,3 +358,49 @@ novelty: { count_weight: 2.0 }
     assert_ne!(s3.state_hash, s1.state_hash);
     let _ = canonical_hash(&map, &bytes); // same path as s3.state_hash
 }
+
+#[test]
+fn grid_triple_is_sentinel_when_any_referenced_guard_fails() {
+    // spec-audit finding 6: a guard-failed room/x/y must not mint fake
+    // per-room cells — the whole triple becomes the sentinel.
+    let yaml = r#"
+schema_version: 1
+kind: feature-map
+meta: { name: guarded-grid, version: 1 }
+regions:
+  - { name: wram, size: 16 }
+features:
+  - { name: mode, region: wram, offset: 0, type: u8, semantics: mode, stability: stable }
+  - name: room
+    region: wram
+    offset: 1
+    type: u8
+    semantics: room_id
+    stability: stable
+    valid_when: { feature: mode, op: eq, value: 7 }
+  - { name: px, region: wram, offset: 2, type: u16le, semantics: position_x, stability: volatile, discretize: { kind: grid, x: px, y: py, room: room, cell_w: 32, cell_h: 16 } }
+  - { name: py, region: wram, offset: 4, type: u16le, semantics: position_y, stability: volatile, discretize: { kind: none } }
+"#;
+    let doc = parse_feature_map(yaml.as_bytes()).unwrap();
+    let layout = vec![scorer_features::ExtractRange {
+        region: "wram".into(),
+        layout_version: 1,
+        offset: 0,
+        len: 6,
+    }];
+    let (map, _) = compile(&doc, yaml.as_bytes(), &layout, None).unwrap();
+
+    let tuple = |mode: u8| {
+        let b = [mode, 3, 69, 0, 33, 0];
+        let state = decode(&map, &b).unwrap();
+        let validity = compute_validity(&map, &state);
+        cell_tuple(&map, &state, &validity).to_vec()
+    };
+    // guard holds: real triple (room 3, x 69/32=2, y 33/16=2)
+    assert_eq!(tuple(7), vec![3, 2, 2]);
+    // room's guard fails: whole triple is the sentinel
+    assert_eq!(
+        tuple(6),
+        vec![INVALID_SENTINEL, INVALID_SENTINEL, INVALID_SENTINEL]
+    );
+}

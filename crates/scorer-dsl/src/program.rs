@@ -86,7 +86,11 @@ struct GoalDoc {
     predicate: PredDoc,
 }
 
+// The novelty block is the one object API.md §4 marks
+// `additionalProperties: false` (it is scorer-recognized, so typos here
+// would silently change scoring) — spec-audit finding 4.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NoveltyDoc {
     #[serde(default = "default_count_weight")]
     count_weight: f64,

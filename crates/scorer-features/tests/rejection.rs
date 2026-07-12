@@ -598,3 +598,48 @@ fn decode_rejects_bad_bcd_nibble() {
         }
     );
 }
+
+// ---- review-round-2 validation rules ---------------------------------------
+
+#[test]
+fn rejects_discretize_on_bytes_field() {
+    // adversarial-review finding 5: bytes fields are hash-exclusion only;
+    // `bits` on a wide bytes field would emit 8*width tuple elements
+    let errs = compile_err(
+        "  - { name: f, region: wram, offset: 0, type: bytes, width: 4, semantics: opaque, stability: stable, discretize: { kind: bits } }\n",
+    );
+    assert!(
+        errs.contains(&MapError::BytesDiscretize {
+            feature: "f".into()
+        }),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn rejects_oversized_region() {
+    // adversarial-review finding 2: a u64::MAX region size used to pass the
+    // saturating bounds check and let later end-offset adds wrap
+    let yaml = base_yaml(OK_FEATURE).replace("size: 64", "size: 18446744073709551615");
+    let doc = parse_feature_map(yaml.as_bytes()).expect("parse");
+    let errs = compile(&doc, yaml.as_bytes(), &full_layout(), None).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| matches!(e, MapError::RegionTooLarge { .. })),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn rejects_discretize_params_above_i64_max() {
+    // adversarial-review finding 9: floor division runs in i64; a larger
+    // u64 divisor flips negative
+    let errs = compile_err(
+        "  - { name: f, region: wram, offset: 0, type: u8, semantics: counter, stability: stable, discretize: { kind: bucket, size: 9223372036854775808 } }\n",
+    );
+    assert!(
+        errs.iter()
+            .any(|e| matches!(e, MapError::DiscretizeParamTooLarge { .. })),
+        "{errs:?}"
+    );
+}

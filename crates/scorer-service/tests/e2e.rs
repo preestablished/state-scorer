@@ -801,3 +801,185 @@ async fn framebuffer_item_errors() {
         ]
     );
 }
+
+/// Regression for adversarial-review finding 1 (CRITICAL): commit and
+/// dedup-window record are one atomic critical section — concurrent
+/// batches with the SAME client_batch_id must apply exactly once, and
+/// every caller gets the identical recorded response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_same_batch_id_applies_exactly_once() {
+    for round in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = std::sync::Arc::new(service(dir.path()));
+        load_artifacts(&svc, "exp").await;
+
+        // race N tasks all sending the identical request
+        let req = batch_request("exp", 42 + round, 0, 8, true);
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let svc = svc.clone();
+            let req = req.clone();
+            handles.push(tokio::spawn(async move {
+                svc.score_batch(Request::new(req)).await
+            }));
+        }
+        let mut encodings = Vec::new();
+        for h in handles {
+            match h.await.unwrap() {
+                Ok(resp) => encodings.push(resp.into_inner().encode_to_vec()),
+                Err(e) if e.code() == Code::ResourceExhausted => {} // permits full: fine
+                Err(e) => panic!("unexpected: {e}"),
+            }
+        }
+        assert!(!encodings.is_empty());
+        // all successful callers observed the identical recorded response
+        for e in &encodings {
+            assert_eq!(e, &encodings[0], "round {round}: divergent responses");
+        }
+        // archive applied exactly once: seq == 1, and each state's cell
+        // was bumped exactly once (visit semantics: 8 distinct states)
+        let stats = svc
+            .stats(Request::new(pb::StatsRequest {
+                experiment_id: "exp".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(stats.archive_seq, 1, "round {round}: double-applied batch");
+        let ck = svc
+            .checkpoint_archive(Request::new(pb::CheckpointArchiveRequest {
+                experiment_id: "exp".into(),
+                checkpoint_id: "race".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(ck.archive_seq, 1, "round {round}");
+    }
+}
+
+/// seq counts APPLIED batches — including all-error batches (pinned
+/// behavior; adversarial-review finding 10).
+#[tokio::test(flavor = "multi_thread")]
+async fn all_error_batch_still_applies() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path());
+    load_artifacts(&svc, "exp").await;
+
+    let req = pb::ScoreBatchRequest {
+        experiment_id: "exp".into(),
+        states: vec![pb::StateInput {
+            node_ref: "bad".into(),
+            feature_bytes: vec![0; 3], // wrong length
+            framebuffer: None,
+            fb_meta: None,
+        }],
+        archive_update: pb::ArchiveUpdateMode::ScoreAndInsert as i32,
+        client_batch_id: "all-err".into(),
+        return_decoded: false,
+    };
+    let resp = svc
+        .score_batch(Request::new(req.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(resp.results[0].error.is_some());
+    assert_eq!(
+        resp.archive_seq, 1,
+        "an all-error batch is still an applied batch"
+    );
+    // and its retry replays byte-identically without another bump
+    let retry = svc
+        .score_batch(Request::new(req))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.encode_to_vec(), retry.encode_to_vec());
+}
+
+/// Stats for an unknown experiment is NOT_FOUND; empty experiment_id is the
+/// process-wide aggregate (review blind-spot coverage).
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_unknown_experiment_and_empty_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path());
+    let e = svc
+        .stats(Request::new(pb::StatsRequest {
+            experiment_id: "ghost".into(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), Code::NotFound);
+    // process-wide form works with zero experiments
+    svc.stats(Request::new(pb::StatsRequest {
+        experiment_id: String::new(),
+    }))
+    .await
+    .unwrap();
+
+    // LoadFeatureMap with an empty ranges list is INVALID_ARGUMENT (distinct
+    // code path from an absent layout message)
+    let e = svc
+        .load_feature_map(Request::new(pb::LoadFeatureMapRequest {
+            experiment_id: "exp".into(),
+            source: Some(pb::load_feature_map_request::Source::InlineYaml(
+                MAP_YAML.as_bytes().to_vec(),
+            )),
+            layout: Some(pb::CompiledLayout { ranges: vec![] }),
+            frame: None,
+            rebin: false,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), Code::InvalidArgument);
+    let e = svc
+        .load_feature_map(Request::new(pb::LoadFeatureMapRequest {
+            experiment_id: "exp".into(),
+            source: Some(pb::load_feature_map_request::Source::InlineYaml(
+                MAP_YAML.as_bytes().to_vec(),
+            )),
+            layout: None,
+            frame: None,
+            rebin: false,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), Code::InvalidArgument);
+}
+
+/// rebin=true with a byte-identical artifact is a no-op — a real re-bin
+/// requires a new map version; same-hash must never drop the cell archive
+/// (spec-audit finding 9).
+#[tokio::test(flavor = "multi_thread")]
+async fn rebin_with_identical_artifact_is_noop() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path());
+    load_artifacts(&svc, "exp").await;
+    svc.score_batch(Request::new(batch_request("exp", 11, 0, 8, false)))
+        .await
+        .unwrap();
+
+    svc.load_feature_map(Request::new(pb::LoadFeatureMapRequest {
+        experiment_id: "exp".into(),
+        source: Some(pb::load_feature_map_request::Source::InlineYaml(
+            MAP_YAML.as_bytes().to_vec(),
+        )),
+        layout: Some(layout()),
+        frame: None,
+        rebin: true,
+    }))
+    .await
+    .expect("identical rebin load succeeds as a no-op");
+
+    let stats = svc
+        .stats(Request::new(pb::StatsRequest {
+            experiment_id: "exp".into(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        stats.cell_count > 0,
+        "cell archive must survive an identical-artifact rebin"
+    );
+}

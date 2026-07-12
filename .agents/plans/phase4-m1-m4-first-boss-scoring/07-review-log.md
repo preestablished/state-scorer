@@ -40,3 +40,52 @@ Both reviewers confirmed full coverage of the IMPLEMENTATION-PLAN §M1–M4
 accept-when lists and the request's acceptance criteria, and endorsed the
 judgment calls on vendoring, scorer-core deletion, Clock/`created_unix_ms`,
 inert visual tier, and the feature-flagged `artifact_ref` fetcher.
+
+---
+
+# Review Log — Round 2 (post-implementation), 2026-07-12
+
+Two independent reviews of the SHIPPED code: (C) spec-conformance audit vs
+the owner docs, (D) adversarial correctness/robustness review. The auditors
+cross-confirmed each other's top finding. All fixes below are in the
+"review round 2" commit; 114 tests green after.
+
+## Applied
+
+| # | Source | Finding | Fix |
+|---|---|---|---|
+| 1 | D1 + C1 | **CRITICAL**: dedup-window record was outside the commit critical section — a concurrent retry of the same client_batch_id could double-apply the archive (cells double-bumped, seq bumped twice, divergent responses) | Commit + response construction + window record now one write-lock critical section; regression test `concurrent_same_batch_id_applies_exactly_once` (20 racing rounds) |
+| 2 | D2 | u64::MAX region sizes passed saturating bounds checks; later unchecked adds wrapped in release (validation bypass) / panicked in debug | `MAX_REGION_SIZE` (4 GiB) + `MAX_TOTAL_LEN` (256 MiB) caps; saturating end-offset comparisons; rejection tests |
+| 3 | D3 | untrusted `uncompressed_len` (u32) drove up-front lz4 output allocations to 4 GiB/item — memory-DoS | bounded by registered stride×height, hard cap 64 MiB, FB_META_MISMATCH beyond |
+| 4 | D4 | checkpoint id `"X.tmp"` collided with checkpoint `"X"`'s temp dir → silent deletion of a valid checkpoint; orphaned tmp dirs never cleaned | work dirs renamed `#tmp#<id>`/`#old#<id>` ('#' outside the id charset); prune cleans orphans; collision test |
+| 5 | D5 | no rule forbade `discretize` on `bytes` fields — cells.rs assumed compile-checked; `bits` on a wide bytes field = 8·width tuple elements per state (CPU amplification) | `MapError::BytesDiscretize` + test |
+| 6 | D6 | same-id overwrite deleted the old dir before renaming the new one (crash window with NO dir for the id) | old dir moved aside, tmp renamed in, aside deleted; tmp dir fsynced |
+| 7 | D7 | restore trusted manifest `files[].name` (path traversal on read) | plain-file-name validation (no `/`, `\`, `..`) |
+| 8 | D8 | dedup window: `==` eviction check degraded to unbounded growth on restored-blob desync; serialized capacity overrode config; silent truncation in rebuild_index | `>=` drain loop; `rebuild_index` returns Err on desync (→ DATA_LOSS); `set_capacity` clamps to config on restore; 5 unit tests |
+| 9 | D9 | bucket size / grid cell dims > i64::MAX flipped the floor-division divisor negative | `MAX_DISCRETIZE_PARAM` (i64::MAX) + rejection test |
+| 10 | D10 | all-error batch bumps seq — ambiguous | KEPT (seq counts applied batches; the batch consumed a client_batch_id and is replayable); pinned by test `all_error_batch_still_applies` |
+| 11 | D11 | fsync-heavy checkpoint I/O under the write lock blocked the tokio worker thread | `block_in_place` around checkpoint/restore file I/O (the per-experiment lock fence stays — intentional) |
+| 12 | D12 + C11 | test blind spots: zstd path, window eviction, concurrent retry, Stats NOT_FOUND, empty layout via gRPC; fuzz never reached layout arithmetic | zstd roundtrip + corruption test; window unit tests; race test; NOT_FOUND/empty-layout tests; fuzz target now derives adversarial offsets/lens from input (2.58M execs clean) |
+| 13 | C4 | `novelty` block is `additionalProperties: false` in API.md §4 but unknown keys were silently ignored | `deny_unknown_fields` on NoveltyDoc |
+| 14 | C6 | grid triple used raw values of guard-failed x/y/room features (guard-failed room minted fake per-room cells) | triple is the INVALID sentinel when ANY of carrying/x/y/room guards fail; test |
+| 15 | C7 | retention deleted checkpoints newer than the restore point (ARCHITECTURE §8.2 violation) | prune keeps the restore point AND everything with mtime ≥ it; test updated to the spec rule |
+| 16 | C9 | rebin gated only on stable_layout_hash: volatile-field insertion could shift FieldIds under kept program bytecode; rebin with byte-identical map dropped cells | rebin now requires the full field list unchanged except discretize (+ unchanged layout); identical-artifact rebin is a no-op; tests |
+| 17 | C12 | Prometheus series deviated from ARCHITECTURE §10 (µs units, missing HELP/TYPE, no novelty-mean gauge) | seconds units, HELP/TYPE headers, `scorer_cell_novelty_mean` added; {stage} breakdown / archive_bytes / error-kind labels deferred to M7 (noted in code) |
+
+## Acknowledged, no code change
+
+- C2 (clock-dependent `archive_ref` means production refs are not
+  reproducible across wall time): already flagged as spec observation 1 in
+  04-resolution.md — the fix belongs in the spec (move `created_unix_ms`
+  out of the hashed prefix), not a local format fork.
+- C3/C5 + informational items (bit-width strictness, threshold edges,
+  failed-guard `not{}` semantics): already spec observations 2–4 in the
+  resolution; awaiting ratification by the owning specs.
+- C10 (fuzz "10 min CI smoke" vs 90 s PR + 600 s nightly): deliberate
+  round-1 review decision (B7); noted in the resolution.
+- C13 (no rayon/bumpalo, 16 MiB heap gate vs "zero growth" wording): the
+  gated numbers pass with wide margin; ARCHITECTURE §9.1/§9.4 mechanics are
+  means, not acceptance criteria — recorded as an observation.
+- C14 (unknown discretize kind errors as whole-doc parse failure instead of
+  a structured warning/BadDiscretize): accepted UX gap; needs a custom
+  deserializer — deferred, noted.

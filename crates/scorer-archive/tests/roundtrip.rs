@@ -106,7 +106,9 @@ fn wrong_ref_is_data_loss() {
 }
 
 #[test]
-fn retention_prunes_oldest_but_protects_restored() {
+fn retention_prunes_older_than_restore_point_only() {
+    // ARCHITECTURE §8.2: keep the newest N, but never delete the last
+    // restored checkpoint NOR anything newer than it.
     let dir = tempfile::tempdir().unwrap();
     let a = filled_archives();
     for i in 0..5 {
@@ -121,19 +123,87 @@ fn retention_prunes_oldest_but_protects_restored() {
         // mtime granularity: nudge ordering
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    prune_checkpoints(dir.path(), "exp-1", 2, Some("ckpt-0")).unwrap();
-    let left: Vec<String> = std::fs::read_dir(dir.path().join("checkpoints/exp-1"))
+
+    // restore point = ckpt-3: only strictly-older checkpoints are prunable
+    prune_checkpoints(dir.path(), "exp-1", 2, Some("ckpt-3")).unwrap();
+    let mut left: Vec<String> = std::fs::read_dir(dir.path().join("checkpoints/exp-1"))
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
+    left.sort();
+    assert_eq!(left, ["ckpt-3", "ckpt-4"]);
+
+    // restore point = the OLDEST: nothing newer may be deleted, so pruning
+    // is a no-op even with keep=1 (conservative per §8.2)
+    let dir2 = tempfile::tempdir().unwrap();
+    for i in 0..3 {
+        checkpoint(
+            dir2.path(),
+            "exp-1",
+            &format!("ckpt-{i}"),
+            &a,
+            &FixedClock(i),
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    prune_checkpoints(dir2.path(), "exp-1", 1, Some("ckpt-0")).unwrap();
+    let left2: Vec<String> = std::fs::read_dir(dir2.path().join("checkpoints/exp-1"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left2.len(), 3, "{left2:?}");
+}
+
+#[test]
+fn checkpoint_id_resembling_tmp_dir_is_not_clobbered() {
+    // adversarial-review finding 4: work dirs use '#' (outside the id
+    // charset), so an id like "ck.tmp" can never collide with them
+    let dir = tempfile::tempdir().unwrap();
+    let a = filled_archives();
+    let victim = checkpoint(dir.path(), "exp-1", "ck.tmp", &a, &FixedClock(1)).unwrap();
+    checkpoint(dir.path(), "exp-1", "ck", &a, &FixedClock(2)).unwrap();
+    // the "ck.tmp" checkpoint still restores intact
+    let (b, _) = restore(dir.path(), "exp-1", "ck.tmp", &victim.archive_ref).unwrap();
+    assert_eq!(b.seq, 42);
+}
+
+#[test]
+fn zstd_compressed_checkpoint_roundtrips() {
+    // adversarial-review finding 12 / spec-audit finding 11: the >4 MiB
+    // zstd write + .zst restore path was previously untested. ~140k seen
+    // hashes ≈ 4.5 MiB of count.pc payload.
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Archives::new([1; 32], [2; 32], 1024);
+    for i in 0..140_000u64 {
+        let mut h = [0u8; 32];
+        h[..8].copy_from_slice(&i.to_le_bytes());
+        a.count.commit_scored(&h, i % 5000);
+    }
+    a.seq = 7;
+    let info = checkpoint(dir.path(), "exp-1", "big", &a, &FixedClock(0)).unwrap();
     assert!(
-        left.contains(&"ckpt-0".to_string()),
-        "protected survives: {left:?}"
+        dir.path()
+            .join("checkpoints/exp-1/big/count.pc.zst")
+            .exists(),
+        "expected the zstd path to trigger"
     );
+    let (b, rinfo) = restore(dir.path(), "exp-1", "big", &info.archive_ref).unwrap();
+    assert_eq!(rinfo.archive_seq, 7);
+    assert_eq!(b.count.seen.len(), 140_000);
+    assert_eq!(b.count.cells, a.count.cells);
+
+    // corruption inside the .zst blob is DATA_LOSS
+    let p = dir.path().join("checkpoints/exp-1/big/count.pc.zst");
+    let mut bytes = std::fs::read(&p).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xFF;
+    std::fs::write(&p, bytes).unwrap();
+    let err = restore(dir.path(), "exp-1", "big", &info.archive_ref).unwrap_err();
     assert!(
-        left.contains(&"ckpt-4".to_string()),
-        "newest survives: {left:?}"
+        matches!(err, scorer_archive::ArchiveError::DataLoss(_)),
+        "{err}"
     );
-    assert!(left.len() <= 3, "{left:?}");
 }

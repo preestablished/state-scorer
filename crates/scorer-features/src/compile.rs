@@ -109,7 +109,32 @@ pub enum MapError {
     },
     #[error("layout is empty")]
     EmptyLayout,
+    #[error("region {region:?} declares size {size} above the supported max {max}")]
+    RegionTooLarge { region: String, size: u64, max: u64 },
+    #[error("layout total_len {total} exceeds the supported max {max}")]
+    TotalLenTooLarge { total: u64, max: u64 },
+    #[error("feature {feature:?}: discretize is not allowed on bytes fields (hash/novelty-exclusion only)")]
+    BytesDiscretize { feature: String },
+    #[error("feature {feature:?}: {what} {value} exceeds the supported max {max}")]
+    DiscretizeParamTooLarge {
+        feature: String,
+        what: String,
+        value: u64,
+        max: u64,
+    },
 }
+
+/// Declared region sizes above this are rejected outright: with sizes and
+/// offsets bounded, all downstream u64 end-offset arithmetic is
+/// overflow-free by construction (adversarial-review finding 2 — a
+/// u64::MAX region size passed saturating bounds checks and let later
+/// unchecked adds wrap in release builds).
+pub const MAX_REGION_SIZE: u64 = 1 << 32; // 4 GiB
+/// Packed feature_bytes buffers above this are rejected (Σ ranges[].len).
+pub const MAX_TOTAL_LEN: u64 = 1 << 28; // 256 MiB
+/// Bucket sizes / grid cell dimensions must fit i64 (floor division runs
+/// in the i64 domain; a larger u64 would flip the divisor negative).
+pub const MAX_DISCRETIZE_PARAM: u64 = i64::MAX as u64;
 
 /// Non-fatal load warnings (returned in LoadFeatureMapResponse.warnings).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +191,13 @@ pub fn compile(
     // -- regions -----------------------------------------------------------
     let mut regions: HashMap<&str, u64> = HashMap::new();
     for r in &doc.regions {
+        if r.size > MAX_REGION_SIZE {
+            errors.push(MapError::RegionTooLarge {
+                region: r.name.clone(),
+                size: r.size,
+                max: MAX_REGION_SIZE,
+            });
+        }
         if regions.insert(r.name.as_str(), r.size).is_some() {
             errors.push(MapError::DuplicateRegion(r.name.clone()));
         }
@@ -202,8 +234,11 @@ pub fn compile(
         for j in (i + 1)..layout.len() {
             let (a, b) = (&layout[i], &layout[j]);
             if a.region == b.region {
-                let a_end = a.offset + a.len as u64;
-                let b_end = b.offset + b.len as u64;
+                // saturating: erroneous huge ranges (already rejected by the
+                // bounds/size checks above) must not wrap into a
+                // false-negative overlap verdict
+                let a_end = a.offset.saturating_add(a.len as u64);
+                let b_end = b.offset.saturating_add(b.len as u64);
                 if a.offset < b_end && b.offset < a_end {
                     errors.push(MapError::LayoutOverlap {
                         a: i,
@@ -214,13 +249,22 @@ pub fn compile(
             }
         }
     }
-    // packed base offsets (packing order = list order)
+    // packed base offsets (packing order = list order); u64 accumulation +
+    // explicit cap keeps this overflow-free on every target width
     let mut packed_base = Vec::with_capacity(layout.len());
-    let mut total_len: usize = 0;
+    let mut total_len_u64: u64 = 0;
     for r in layout {
-        packed_base.push(total_len);
-        total_len += r.len as usize;
+        packed_base.push(total_len_u64 as usize);
+        total_len_u64 += r.len as u64; // len is u32; bounded by ranges * u32
     }
+    if total_len_u64 > MAX_TOTAL_LEN {
+        errors.push(MapError::TotalLenTooLarge {
+            total: total_len_u64,
+            max: MAX_TOTAL_LEN,
+        });
+        total_len_u64 = 0; // neutralize downstream derivation on bad input
+    }
+    let total_len = total_len_u64 as usize;
 
     // -- first pass over features: everything except grid/valid_when -------
     struct Pre<'a> {
@@ -442,6 +486,35 @@ pub fn compile(
                 feature: p.name.to_string(),
             });
         }
+        // bytes fields are hash/novelty-EXCLUSION only: any non-none
+        // discretize is rejected — cells.rs relies on this invariant, and
+        // `bits` on a wide bytes field would emit 8·width tuple elements
+        // per scored state (adversarial-review finding 5)
+        if matches!(p.ty, FieldType::Bytes { .. }) && !matches!(d, Discretize::None) {
+            errors.push(MapError::BytesDiscretize {
+                feature: p.name.to_string(),
+            });
+        }
+        // floor division runs in the i64 domain: parameters above i64::MAX
+        // would flip the divisor negative (adversarial-review finding 9)
+        let too_large = |what: &str, value: u64, errors: &mut Vec<MapError>| {
+            if value > MAX_DISCRETIZE_PARAM {
+                errors.push(MapError::DiscretizeParamTooLarge {
+                    feature: p.name.to_string(),
+                    what: what.to_string(),
+                    value,
+                    max: MAX_DISCRETIZE_PARAM,
+                });
+            }
+        };
+        match &d {
+            Discretize::Bucket { size } => too_large("bucket size", *size, &mut errors),
+            Discretize::Grid { cell_w, cell_h, .. } => {
+                too_large("grid cell_w", *cell_w, &mut errors);
+                too_large("grid cell_h", *cell_h, &mut errors);
+            }
+            _ => {}
+        }
         discretizes.push(d);
     }
 
@@ -469,7 +542,9 @@ pub fn compile(
         for (ri, r) in layout.iter().enumerate() {
             if r.region == p.region
                 && p.offset >= r.offset
-                && p.offset + width <= r.offset + r.len as u64
+                // saturating: defensive against erroneous huge values that
+                // earlier checks already pushed errors for
+                && p.offset.saturating_add(width) <= r.offset.saturating_add(r.len as u64)
             {
                 found = Some(ri);
                 break; // ranges are non-overlapping; first match is the only one

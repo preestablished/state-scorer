@@ -13,17 +13,36 @@ fuzz_target!(|data: &[u8]| {
 
     let Ok(doc) = parse_feature_map(head) else { return };
 
-    // Derive a layout that covers each declared region wholesale (one range
-    // per region, capped) so compile exercises coverage/derivation paths.
+    // Derive layouts from the input so offset/len arithmetic in compile is
+    // actually fuzzed (adversarial-review finding 12: pinned offsets left
+    // the overflow surface unreachable). Some derived ranges are wild —
+    // compile must reject them with typed errors, never panic.
+    let mut seed = tail.iter().fold(0u64, |a, &b| a.rotate_left(8) ^ b as u64);
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
+    };
     let layout: Vec<ExtractRange> = doc
         .regions
         .iter()
         .take(8)
-        .map(|r| ExtractRange {
-            region: r.name.clone(),
-            layout_version: 1,
-            offset: 0,
-            len: r.size.min(1 << 16) as u32,
+        .flat_map(|r| {
+            let a = next();
+            let b = next();
+            [
+                ExtractRange {
+                    region: r.name.clone(),
+                    layout_version: 1,
+                    offset: 0,
+                    len: r.size.min(1 << 16) as u32,
+                },
+                ExtractRange {
+                    region: r.name.clone(),
+                    layout_version: 1,
+                    offset: a, // arbitrary, possibly huge
+                    len: (b & 0x1_FFFF) as u32,
+                },
+            ]
         })
         .collect();
 

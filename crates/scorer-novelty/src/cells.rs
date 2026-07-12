@@ -89,9 +89,16 @@ pub fn cell_tuple(
                 cell_h,
             } => {
                 // triple (room_value, floor(x/cell_w), floor(y/cell_h)) —
-                // per-room spatial cells. If the CARRYING feature's guard
-                // failed, all three slots are the sentinel.
-                if valid {
+                // per-room spatial cells. The triple is the sentinel when
+                // ANY involved feature's guard failed: the carrying feature
+                // OR x/y/room — a guard-failed room value must not mint
+                // fake per-room cells (spec-audit finding 6; ARCHITECTURE
+                // §6.2's sentinel rule read per contributing feature).
+                let grid_valid = valid
+                    && validity[*x as usize]
+                    && validity[*y as usize]
+                    && validity[*room as usize];
+                if grid_valid {
                     tuple.push(enc(value_i64(state, *room)));
                     tuple.push(enc(value_i64(state, *x).div_euclid(*cell_w as i64)));
                     tuple.push(enc(value_i64(state, *y).div_euclid(*cell_h as i64)));

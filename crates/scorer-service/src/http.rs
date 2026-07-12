@@ -69,16 +69,35 @@ async fn metrics(State(registry): State<Arc<Registry>>) -> String {
     out.push_str(&format!(
         "# HELP scorer_cells_total Distinct novelty cells\n# TYPE scorer_cells_total gauge\nscorer_cells_total {cells}\n"
     ));
+    // per-experiment gauges (ARCHITECTURE §10 names; seconds units).
+    // Deferred to M7 hardening: {stage} latency breakdown,
+    // scorer_archive_bytes, scorer_archive_checkpoint_seconds,
+    // item-error {kind} labels.
+    out.push_str(
+        "# HELP scorer_batch_latency_seconds ScoreBatch latency quantiles\n\
+         # TYPE scorer_batch_latency_seconds gauge\n\
+         # HELP scorer_dedup_rate duplicates / states scored\n\
+         # TYPE scorer_dedup_rate gauge\n\
+         # HELP scorer_cell_novelty_mean mean count-novelty over the last 1k states\n\
+         # TYPE scorer_cell_novelty_mean gauge\n",
+    );
     for c in &contexts {
         let (p50, p90, p99, max) = c.stats.latency_percentiles();
         let id = &c.experiment_id;
+        let s = |us: u64| us as f64 / 1e6;
         out.push_str(&format!(
-            "scorer_batch_latency_us{{experiment=\"{id}\",quantile=\"0.5\"}} {p50}\n\
-             scorer_batch_latency_us{{experiment=\"{id}\",quantile=\"0.9\"}} {p90}\n\
-             scorer_batch_latency_us{{experiment=\"{id}\",quantile=\"0.99\"}} {p99}\n\
-             scorer_batch_latency_us{{experiment=\"{id}\",quantile=\"1.0\"}} {max}\n\
-             scorer_dedup_rate{{experiment=\"{id}\"}} {}\n",
-            c.stats.dedup_rate()
+            "scorer_batch_latency_seconds{{experiment=\"{id}\",quantile=\"0.5\"}} {}\n\
+             scorer_batch_latency_seconds{{experiment=\"{id}\",quantile=\"0.9\"}} {}\n\
+             scorer_batch_latency_seconds{{experiment=\"{id}\",quantile=\"0.99\"}} {}\n\
+             scorer_batch_latency_seconds{{experiment=\"{id}\",quantile=\"1.0\"}} {}\n\
+             scorer_dedup_rate{{experiment=\"{id}\"}} {}\n\
+             scorer_cell_novelty_mean{{experiment=\"{id}\"}} {}\n",
+            s(p50),
+            s(p90),
+            s(p99),
+            s(max),
+            c.stats.dedup_rate(),
+            c.stats.mean_count_novelty_last_1k(),
         ));
     }
     out
