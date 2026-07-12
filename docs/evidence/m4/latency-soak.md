@@ -15,12 +15,15 @@
 |---|---|---|---|---|---|---|---|
 | 60 s shakeout (15 s warmup) | quiet box | 676 | 1755 | 5347 | 42527 | 47.6 KiB | PASS/PASS/PASS |
 | 600 s soak #1 (120 s warmup) | **contaminated**: full-workspace cargo clippy+test builds running concurrently on the same box | 1115 | 5427 | 17919 | 183551 | 158 KiB | p99 FAIL (CPU contention) |
-| 600 s soak #2 (120 s warmup) | quiet box — **the evidence run** | 732 | 2415 | 7699 | 134655 | 113 KiB | **PASS/PASS/PASS** |
+| 600 s soak #2 (120 s warmup) | quiet box, M4 commit `09439cf` | 732 | 2415 | 7699 | 134655 | 113 KiB | PASS/PASS/PASS |
+| 600 s soak #3 (120 s warmup) | quiet box, post-review-round-2 build `9c1e57a` — **the evidence run** | 807 | 2329 | 5659 | 49631 | 40 KiB | **PASS/PASS/PASS** |
 
 Soak #1 is retained for honesty: its p99 failure is attributable to
 concurrent full-workspace cargo builds on the measurement host, not the
-service (soak #2 under controlled conditions is the evidence run —
-1,573,538 measured batches, 50,353,216 states). Zero steady-state heap
-growth held in every run (≤ 160 KiB drift, far under the 16 MiB gate).
+service. Soak #3 re-validated the gates after the review-round-2 race fix
+moved response encoding inside the commit critical section (1,593,196
+measured batches, 50,982,272 states — p99 actually improved). Zero
+steady-state heap growth held in every run (≤ 160 KiB drift, far under
+the 16 MiB gate).
 
 Command: `cargo run --release -p scorer-service --bin loadtest -- --duration-secs 600 --warmup-secs 120`

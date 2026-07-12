@@ -20,6 +20,7 @@ and the exit-gate evidence run (needs the real-capture corpus —
 | M2 | `7fcfddd` | scorer-dsl: program compiler + evaluator; demo-game.yaml + 7 hand-computed states; proptest; 1.37 µs/state bench |
 | M3 | `b9a6437` | scorer-novelty: canonical hash, discretize kinds, cell keys, CountArchive; golden value literals; exhaustive flip tests |
 | M4 | `09439cf` | scorer-archive + scorer-service: full RPC surface, checkpoint/restore/replay, e2e suite incl. archive determinism in CI, load/soak harness |
+| Review round 2 | `9c1e57a` | post-implementation two-reviewer pass (spec audit + adversarial): fixed a concurrent-retry double-apply race in ScoreBatch, trust-boundary hardening (overflow caps, lz4 allocation bound, checkpoint tmp-dir collision, retention spec rule, grid guard sentinel, rebin field-list check); tests 99 → 114. Adjudication: plan dir `07-review-log.md` round 2 |
 
 ## Beads
 
@@ -66,10 +67,12 @@ if this repo is private, substitute a Spark-side `cargo test` run.
   1.37 µs/state median (decode+validity+evaluate 1.3747 µs; evaluate-only
   1.3808 µs) — `docs/evidence/m2/bench.md`.
 - **M4 K=32 CPU path** (gate p50 ≤ 1.5 ms / p99 ≤ 8 ms at 4 inflight, real
-  loopback gRPC, release):
-  - 10-min soak, quiet box: p50 732 µs / p90 2415 µs / p99 7699 µs / max 134.7 ms over 1,573,538 batches (50.3M states) — PASS — `docs/evidence/m4/latency-soak.md`
-  - heap gate: jemalloc allocated delta between minute 2 and minute 10
-    = 113 KiB (gate < 16 MiB) — zero steady-state heap growth.
+  loopback gRPC, release): 10-min soak at the final SHA (`9c1e57a`,
+  post-review race fix): p50 807 µs / p90 2329 µs / p99 5659 µs / max
+  49.6 ms over 1,593,196 batches (51.0M states) — PASS; heap gate:
+  jemalloc allocated delta between minute 2 and minute 10 = 40 KiB
+  (gate < 16 MiB) — zero steady-state heap growth. Earlier runs at
+  `09439cf` also passed — full table in `docs/evidence/m4/latency-soak.md`.
 - **Fuzz:** parse_and_decode, 9.3M execs / 600 s, zero panics —
   `docs/evidence/m1/fuzz-smoke.md`.
 - **Manual bin-level kill/restore** of `state-scorerd` (kill -9 → fresh
