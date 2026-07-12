@@ -8,4 +8,38 @@ version = "0.1.0"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-determinism-proto = { path = "../control-plane/crates/determinism-proto", default-features = false }
+scorer-proto = { path = "crates/scorer-proto" }
+scorer-features = { path = "crates/scorer-features" }
+scorer-dsl = { path = "crates/scorer-dsl" }
+scorer-novelty = { path = "crates/scorer-novelty" }
+scorer-archive = { path = "crates/scorer-archive" }
+
+# pins matched to control-plane's determinism-proto where shared
+prost = "0.14.4"
+tonic = "0.14.6"
+tonic-prost = "0.14.6"
+
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+serde_json = "1"
+blake3 = "1"
+hashbrown = { version = "0.15", features = ["serde"] }
+smallvec = { version = "1", features = ["serde"] }
+thiserror = "2"
+postcard = { version = "1", features = ["alloc"] }
+parking_lot = "0.12"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+rayon = "1"
+zstd = "0.13"
+lz4_flex = "0.11"
+hdrhistogram = "7"
+tikv-jemallocator = "0.6"
+jemalloc-ctl = "0.5"
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+criterion = "0.5"
+proptest = "1"
+tempfile = "3"

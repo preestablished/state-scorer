@@ -1,8 +1,19 @@
 [package]
 name = "scorer-proto"
-version.workspace = true
 edition.workspace = true
+version.workspace = true
 license.workspace = true
+description = "tonic codegen for determinism.scorer.v1 (vendored from control-plane, pinned by hash)"
 
 [dependencies]
-determinism-proto = { workspace = true, features = ["scorer"] }
+prost = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
+
+[dev-dependencies]
+blake3 = { workspace = true }
+
+[build-dependencies]
+prost-build = "0.14.4"
+tonic-prost-build = "0.14.6"
+protoc-bin-vendored = "3"

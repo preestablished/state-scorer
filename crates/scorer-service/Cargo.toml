@@ -1,8 +1,34 @@
 [package]
 name = "scorer-service"
-version.workspace = true
 edition.workspace = true
+version.workspace = true
 license.workspace = true
+description = "tonic server: experiment registry, batch pipeline, metrics, /healthz"
+
+[[bin]]
+name = "state-scorerd"
+path = "src/main.rs"
 
 [dependencies]
-scorer-proto = { path = "../scorer-proto" }
+scorer-proto = { workspace = true }
+scorer-features = { workspace = true }
+scorer-dsl = { workspace = true }
+scorer-novelty = { workspace = true }
+scorer-archive = { workspace = true }
+
+prost = { workspace = true }
+tonic = { workspace = true }
+tokio = { workspace = true }
+rayon = { workspace = true }
+parking_lot = { workspace = true }
+hashbrown = { workspace = true }
+axum = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+blake3 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+serde_yaml = { workspace = true }

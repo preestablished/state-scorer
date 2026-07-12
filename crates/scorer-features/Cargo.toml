@@ -1,5 +1,13 @@
 [package]
 name = "scorer-features"
-version.workspace = true
 edition.workspace = true
+version.workspace = true
 license.workspace = true
+description = "Canonical feature-map parsing, validation, compiled layout, byte decoding"
+
+[dependencies]
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+blake3 = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }

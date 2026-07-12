@@ -1,0 +1,22 @@
+[package]
+name = "scorer-dsl"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Predicate engine + scoring-program compiler/evaluator (bytecode)"
+
+[dependencies]
+scorer-features = { workspace = true }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+blake3 = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "eval"
+harness = false

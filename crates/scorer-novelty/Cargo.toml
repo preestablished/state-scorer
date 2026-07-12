@@ -1,0 +1,18 @@
+[package]
+name = "scorer-novelty"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Canonical state hash, cell discretization, count-based novelty archive"
+
+[dependencies]
+scorer-features = { workspace = true }
+scorer-dsl = { workspace = true }
+blake3 = { workspace = true }
+hashbrown = { workspace = true }
+smallvec = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_yaml = { workspace = true }
