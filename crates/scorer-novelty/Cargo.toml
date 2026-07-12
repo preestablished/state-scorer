@@ -15,4 +15,5 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+scorer-dsl = { path = "../scorer-dsl" }
 serde_yaml = { workspace = true }
