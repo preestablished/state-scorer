@@ -1,0 +1,11 @@
+schema_version: 1
+kind: scoring-program
+meta: { name: e2e-prog, feature_map: e2e-map, version: 1 }
+stages:
+  monotone: true
+  list:
+    - { name: moved, points: 100, when: { feature: area, op: ne, value: 0 } }
+    - { name: armed, points: 200, when: { feature: flags, op: bit_set, bit: 0 } }
+penalties:
+  - { name: dead, when: { feature: mode, op: eq, value: 25 }, action: prune }
+goal: { name: done, predicate: { feature: mode, op: eq, value: 9 } }

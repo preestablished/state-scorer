@@ -28,7 +28,15 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 blake3 = { workspace = true }
 thiserror = { workspace = true }
+lz4_flex.workspace = true
+serde_json.workspace = true
+hdrhistogram.workspace = true
+tikv-jemallocator.workspace = true
+
+tokio-stream = "0.1.18"
+tikv-jemalloc-ctl.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
-tempfile = { workspace = true }
+tempfile.workspace = true
 serde_yaml = { workspace = true }
