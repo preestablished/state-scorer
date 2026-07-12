@@ -1,0 +1,104 @@
+# Golden decode pairs for map-d. HAND-WRITTEN (see map-a.yaml header).
+#
+# Layout: two ranges, OUT of address order.
+#   range 0: wram[0x108..0x10C) -> buf 0..4
+#   range 1: wram[0x100..0x108) -> buf 4..12
+#   buf offsets: boss=0, depth_be=2..3, room=4..5, px=6..7, py=8..9,
+#                coins=10..11
+#   (buf 1 unused range padding)
+map: map-d.yaml
+layout:
+  - { region: wram, layout_version: 1, offset: 0x108, len: 4 }
+  - { region: wram, layout_version: 1, offset: 0x100, len: 8 }
+cases:
+  - name: representative_values
+    # boss: 0x01 (bit 0) ; depth_be u16be: 00 02 -> 2
+    # room u16le: 03 00 -> 3 ; px: 45 00 -> 69 ; py: 21 00 -> 33
+    # coins bcd16le: 34 12 -> low pair 0x34=34, high pair 0x12=12
+    #   -> 12*100 + 34 = 1234
+    feature_bytes: "01 00 00 02 03 00 45 00 21 00 34 12"
+    expect:
+      boss: { flags: 1 }
+      depth_be: { uint: 2 }
+      room: { uint: 3 }
+      px: { uint: 69 }
+      py: { uint: 33 }
+      coins: { uint: 1234 }
+  - name: all_zero
+    feature_bytes: "00 00 00 00 00 00 00 00 00 00 00 00"
+    expect:
+      boss: { flags: 0 }
+      depth_be: { uint: 0 }
+      room: { uint: 0 }
+      px: { uint: 0 }
+      py: { uint: 0 }
+      coins: { uint: 0 }
+  - name: bcd_boundary
+    # coins: 99 99 -> 9999 ; boss 0xFF ; depth_be FF FF -> 65535
+    # room: FF FF -> 65535 ; px: FF FF -> 65535 ; py: FF FF -> 65535
+    feature_bytes: "FF 00 FF FF FF FF FF FF FF FF 99 99"
+    expect:
+      boss: { flags: 255 }
+      depth_be: { uint: 65535 }
+      room: { uint: 65535 }
+      px: { uint: 65535 }
+      py: { uint: 65535 }
+      coins: { uint: 9999 }
+  - name: single_units
+    # room: 01 00 -> 1 ; px: 20 00 -> 0x20 = 32 ; py: 10 00 -> 16
+    # coins: 01 00 -> 1 ; boss 0x08 (bit 3) ; depth_be: 00 01 -> 1
+    feature_bytes: "08 00 00 01 01 00 20 00 10 00 01 00"
+    expect:
+      boss: { flags: 8 }
+      depth_be: { uint: 1 }
+      room: { uint: 1 }
+      px: { uint: 32 }
+      py: { uint: 16 }
+      coins: { uint: 1 }
+  - name: endian_split_16
+    # depth_be u16be: 12 34 -> 0x1234 = 4660 ; room u16le: 34 12 -> 4660
+    # (same value via opposite byte orders)
+    # px: E8 03 -> 1000 ; py: D0 07 -> 0x07D0 = 2000 ; coins: 78 56 -> 5678
+    feature_bytes: "02 00 12 34 34 12 E8 03 D0 07 78 56"
+    expect:
+      boss: { flags: 2 }
+      depth_be: { uint: 4660 }
+      room: { uint: 4660 }
+      px: { uint: 1000 }
+      py: { uint: 2000 }
+      coins: { uint: 5678 }
+  - name: grid_cell_boundary_values
+    # px: 1F 00 -> 31 (last x of cell 0 at cell_w 32)
+    # py: 0F 00 -> 15 (last y of cell 0 at cell_h 16)
+    # room: 02 00 -> 2 ; coins: 00 05 -> 5*100+0 = 500 ; boss 0x03
+    feature_bytes: "03 00 00 00 02 00 1F 00 0F 00 00 05"
+    expect:
+      boss: { flags: 3 }
+      depth_be: { uint: 0 }
+      room: { uint: 2 }
+      px: { uint: 31 }
+      py: { uint: 15 }
+      coins: { uint: 500 }
+  - name: grid_cell_first_of_next
+    # px: 20 00 -> 32 (first x of cell 1) ; py: 10 00 -> 16 (first y of cell 1)
+    # room: 02 00 -> 2 ; coins: 21 43 -> 43*100+21 = 4321 ; boss 0x0F
+    feature_bytes: "0F 00 00 03 02 00 20 00 10 00 21 43"
+    expect:
+      boss: { flags: 15 }
+      depth_be: { uint: 3 }
+      room: { uint: 2 }
+      px: { uint: 32 }
+      py: { uint: 16 }
+      coins: { uint: 4321 }
+  - name: high_bits_and_midrange
+    # boss: 0x80 (bit 7) ; depth_be: 0B B8 -> 0x0BB8 = 3000
+    # room: 0A 00 -> 10 ; px: 39 30 -> 0x3039 = 12345 ; py: 88 13 -> 0x1388
+    #   = 5000 ; coins: 89 67 -> 67*100+89 = 6789
+    feature_bytes: "80 00 0B B8 0A 00 39 30 88 13 89 67"
+    expect:
+      boss: { flags: 128 }
+      depth_be: { uint: 3000 }
+      room: { uint: 10 }
+      px: { uint: 12345 }
+      py: { uint: 5000 }
+      coins: { uint: 6789 }

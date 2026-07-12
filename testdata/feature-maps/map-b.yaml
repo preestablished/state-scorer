@@ -1,0 +1,52 @@
+# Synthetic golden map B — u32le / u32be / i16le / i16be / bcd16le / u16le,
+# two regions, bucket discretize. Hand-written for M1 golden tests.
+schema_version: 1
+kind: feature-map
+meta:
+  name: map-b
+  workload: synthetic
+  game_revision: "n/a"
+  version: 1
+regions:
+  - { name: wram, size: 128 }
+  - { name: sram, size: 32 }
+features:
+  - name: gold
+    region: wram
+    offset: 0x10
+    type: u32le
+    semantics: resource
+    stability: stable
+    discretize: { kind: bucket, size: 100 }
+  - name: lives_be
+    region: wram
+    offset: 0x14
+    type: u32be
+    semantics: counter
+    stability: stable
+    discretize: { kind: identity }
+  - name: vel_x
+    region: wram
+    offset: 0x18
+    type: i16le
+    semantics: opaque
+    stability: volatile
+  - name: vel_y
+    region: wram
+    offset: 0x1A
+    type: i16be
+    semantics: opaque
+    stability: volatile
+  - name: score4
+    region: sram
+    offset: 0x00
+    type: bcd16le
+    semantics: counter
+    stability: stable
+    discretize: { kind: bucket, size: 16 }
+  - name: timer
+    region: wram
+    offset: 0x20
+    type: u16le
+    semantics: timer
+    stability: volatile

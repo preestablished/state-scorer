@@ -1,0 +1,53 @@
+# Synthetic golden map D — grid discretize (per-room spatial cells) plus
+# bcd16le / bitflags8 / u16be. Hand-written for M1 golden tests; the grid
+# semantics themselves are pinned by M3 cell tests.
+schema_version: 1
+kind: feature-map
+meta:
+  name: map-d
+  workload: synthetic
+  game_revision: "n/a"
+  version: 1
+regions:
+  - { name: wram, size: 512 }
+features:
+  - name: room
+    region: wram
+    offset: 0x100
+    type: u16le
+    semantics: room_id
+    stability: stable
+    discretize: { kind: identity }
+  - name: px
+    region: wram
+    offset: 0x102
+    type: u16le
+    semantics: position_x
+    stability: volatile
+    discretize: { kind: grid, x: px, y: py, room: room, cell_w: 32, cell_h: 16 }
+  - name: py
+    region: wram
+    offset: 0x104
+    type: u16le
+    semantics: position_y
+    stability: volatile
+    discretize: { kind: none }
+  - name: coins
+    region: wram
+    offset: 0x106
+    type: bcd16le
+    semantics: resource
+    stability: stable
+  - name: boss
+    region: wram
+    offset: 0x108
+    type: bitflags8
+    semantics: progress_flag
+    stability: stable
+    discretize: { kind: bits }
+  - name: depth_be
+    region: wram
+    offset: 0x10A
+    type: u16be
+    semantics: opaque
+    stability: volatile

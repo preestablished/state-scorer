@@ -1,0 +1,64 @@
+# Synthetic golden map A — u8 / u16le / u16be / i8 / bcd8 / bitflags8,
+# threshold + identity + bits discretize. Hand-written for M1 golden tests.
+schema_version: 1
+kind: feature-map
+meta:
+  name: map-a
+  workload: synthetic
+  game_revision: "n/a"
+  version: 1
+regions:
+  - { name: wram, size: 64 }
+features:
+  - name: counter_u8
+    region: wram
+    offset: 32
+    type: u8
+    semantics: counter
+    stability: stable
+    discretize: { kind: identity }
+  - name: score_bcd
+    region: wram
+    offset: 33
+    type: bcd8
+    semantics: counter
+    stability: stable
+  - name: pos_x
+    region: wram
+    offset: 34
+    type: u16le
+    semantics: position_x
+    stability: volatile
+  - name: big_end
+    region: wram
+    offset: 36
+    type: u16be
+    semantics: resource
+    stability: stable
+  - name: delta
+    region: wram
+    offset: 38
+    type: i8
+    semantics: counter
+    stability: stable
+  - name: mode
+    region: wram
+    offset: 0
+    type: u8
+    semantics: mode
+    stability: stable
+    discretize: { kind: identity }
+  - name: health
+    region: wram
+    offset: 2
+    type: u16le
+    semantics: health
+    stability: stable
+    discretize: { kind: threshold, edges: [1, 30, 100, 300] }
+  - name: flags8
+    region: wram
+    offset: 4
+    type: bitflags8
+    semantics: flags
+    stability: stable
+    discretize: { kind: bits }

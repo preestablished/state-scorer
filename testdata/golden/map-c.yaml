@@ -1,0 +1,119 @@
+# Golden decode pairs for map-c. HAND-WRITTEN (see map-a.yaml header).
+#
+# Layout: two ranges, OUT of address order — the higher range packs first.
+#   range 0: wram[0x50..0x58) -> buf 0..8
+#   range 1: wram[0x40..0x50) -> buf 8..24
+#   buf offsets: blob=0..3, mode=4, gated=5, world_x=8..11, world_y=12..15,
+#                upgrade16=16..17, event32=18..21
+#   (buf 6..7, 22..23 unused range padding)
+#
+# `blob` is a bytes field: it decodes to Raw (no value); the expected entry
+# says raw. `gated`'s decode value is present regardless of the guard —
+# validity is computed separately (guard behavior is pinned in unit tests).
+map: map-c.yaml
+layout:
+  - { region: wram, layout_version: 1, offset: 0x50, len: 8 }
+  - { region: wram, layout_version: 1, offset: 0x40, len: 16 }
+cases:
+  - name: representative_values
+    # world_x i32le: 40 E2 01 00 -> 0x0001E240 = 123456
+    # world_y i32be: 00 01 E2 40 -> 0x0001E240 = 123456
+    # upgrade16 bitflags16le: 05 00 -> 0x0005 (bits 0,2)
+    # event32 bitflags32le: 01 00 00 80 -> 0x80000001 = 2147483649
+    # mode: 0x07 -> guard for gated holds ; gated: 0x2A = 42
+    feature_bytes: "DE AD BE EF 07 2A 00 00 40 E2 01 00 00 01 E2 40 05 00 01 00 00 80 00 00"
+    expect:
+      world_x: { int: 123456 }
+      world_y: { int: 123456 }
+      upgrade16: { flags: 5 }
+      event32: { flags: 2147483649 }
+      blob: raw
+      mode: { uint: 7 }
+      gated: { uint: 42 }
+  - name: all_zero
+    feature_bytes: "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+    expect:
+      world_x: { int: 0 }
+      world_y: { int: 0 }
+      upgrade16: { flags: 0 }
+      event32: { flags: 0 }
+      blob: raw
+      mode: { uint: 0 }
+      gated: { uint: 0 }
+  - name: i32_minimum
+    # world_x i32le: 00 00 00 80 -> 0x80000000 -> -2147483648 (sign extend)
+    # world_y i32be: 80 00 00 00 -> 0x80000000 -> -2147483648
+    # upgrade16: FF FF -> 0xFFFF = 65535 ; event32: FF FF FF FF -> 4294967295
+    feature_bytes: "00 00 00 00 09 FF 00 00 00 00 00 80 80 00 00 00 FF FF FF FF FF FF 00 00"
+    expect:
+      world_x: { int: -2147483648 }
+      world_y: { int: -2147483648 }
+      upgrade16: { flags: 65535 }
+      event32: { flags: 4294967295 }
+      blob: raw
+      mode: { uint: 9 }
+      gated: { uint: 255 }
+  - name: i32_maximum
+    # world_x i32le: FF FF FF 7F -> 0x7FFFFFFF = 2147483647
+    # world_y i32be: 7F FF FF FF -> 2147483647
+    # upgrade16: 00 80 -> 0x8000 = 32768 (high bit only)
+    # event32: 00 00 00 01 -> 0x01000000 = 16777216 (little-endian!)
+    feature_bytes: "00 00 00 00 07 01 00 00 FF FF FF 7F 7F FF FF FF 00 80 00 00 00 01 00 00"
+    expect:
+      world_x: { int: 2147483647 }
+      world_y: { int: 2147483647 }
+      upgrade16: { flags: 32768 }
+      event32: { flags: 16777216 }
+      blob: raw
+      mode: { uint: 7 }
+      gated: { uint: 1 }
+  - name: minus_one
+    # world_x i32le: FF FF FF FF -> -1 ; world_y i32be: FF FF FF FF -> -1
+    feature_bytes: "01 02 03 04 00 00 00 00 FF FF FF FF FF FF FF FF 01 00 02 00 00 00 00 00"
+    expect:
+      world_x: { int: -1 }
+      world_y: { int: -1 }
+      upgrade16: { flags: 1 }
+      event32: { flags: 2 }
+      blob: raw
+      mode: { uint: 0 }
+      gated: { uint: 0 }
+  - name: endian_asymmetry_i32
+    # world_x i32le: 01 02 03 04 -> 0x04030201 = 67305985
+    # world_y i32be: 01 02 03 04 -> 0x01020304 = 16909060
+    feature_bytes: "AA BB CC DD 07 63 00 00 01 02 03 04 01 02 03 04 34 12 78 56 34 12 00 00"
+    expect:
+      world_x: { int: 67305985 }
+      world_y: { int: 16909060 }
+      # upgrade16: 34 12 -> 0x1234 = 4660
+      upgrade16: { flags: 4660 }
+      # event32: 78 56 34 12 -> 0x12345678 = 305419896
+      event32: { flags: 305419896 }
+      blob: raw
+      mode: { uint: 7 }
+      gated: { uint: 99 }
+  - name: negative_hundred
+    # world_x i32le: 9C FF FF FF -> 0xFFFFFF9C -> -100
+    # world_y i32be: FF FF FF 9C -> -100
+    feature_bytes: "00 11 22 33 05 05 00 00 9C FF FF FF FF FF FF 9C 02 00 04 00 00 00 00 00"
+    expect:
+      world_x: { int: -100 }
+      world_y: { int: -100 }
+      upgrade16: { flags: 2 }
+      event32: { flags: 4 }
+      blob: raw
+      mode: { uint: 5 }
+      gated: { uint: 5 }
+  - name: alternating_flag_bits
+    # upgrade16: 55 AA -> 0xAA55 = 43605 ; event32: AA 55 AA 55 -> 0x55AA55AA
+    #   = 1437226410
+    # world_x i32le: 10 00 00 00 -> 16 ; world_y i32be: 00 00 00 10 -> 16
+    feature_bytes: "FF EE DD CC 07 10 00 00 10 00 00 00 00 00 00 10 55 AA AA 55 AA 55 00 00"
+    expect:
+      world_x: { int: 16 }
+      world_y: { int: 16 }
+      upgrade16: { flags: 43605 }
+      event32: { flags: 1437226410 }
+      blob: raw
+      mode: { uint: 7 }
+      gated: { uint: 16 }

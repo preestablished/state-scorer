@@ -40,3 +40,11 @@ jobs:
           diff \
             repo/crates/scorer-proto/proto/determinism/scorer/v1/scorer.proto \
             control-plane/crates/determinism-proto/proto/determinism/scorer/v1/scorer.proto
+
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo +nightly fuzz run parse_and_decode -- -max_total_time=90

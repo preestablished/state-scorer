@@ -1,0 +1,125 @@
+# Golden decode pairs for map-b. HAND-WRITTEN (see map-a.yaml header).
+#
+# Layout: three ranges, cross-region, OUT of address order — sram packs
+# before wram, and within wram the higher range packs before the lower one.
+#   range 0: sram[0x00..0x04)  -> buf 0..4
+#   range 1: wram[0x18..0x24)  -> buf 4..16
+#   range 2: wram[0x10..0x18)  -> buf 16..24
+#   buf offsets: score4=0..1, vel_x=4..5, vel_y=6..7, timer=12..13,
+#                gold=16..19, lives_be=20..23
+#   (buf 2..3, 8..11, 14..15 unused range padding)
+map: map-b.yaml
+layout:
+  - { region: sram, layout_version: 1, offset: 0, len: 4 }
+  - { region: wram, layout_version: 1, offset: 0x18, len: 12 }
+  - { region: wram, layout_version: 1, offset: 0x10, len: 8 }
+cases:
+  - name: representative_values
+    # score4 bcd16le: bytes 97 45 -> low pair 0x97=97, high pair 0x45=45
+    #   -> 45*100 + 97 = 4597
+    # vel_x i16le: 0A 00 -> 10
+    # vel_y i16be: FF F6 -> 0xFFF6 -> -10
+    # timer u16le: E8 03 -> 0x03E8 = 1000
+    # gold u32le: 78 56 34 12 -> 0x12345678 = 305419896
+    # lives_be u32be: 00 00 00 03 -> 3
+    feature_bytes: "97 45 00 00 0A 00 FF F6 00 00 00 00 E8 03 00 00 78 56 34 12 00 00 00 03"
+    expect:
+      score4: { uint: 4597 }
+      vel_x: { int: 10 }
+      vel_y: { int: -10 }
+      timer: { uint: 1000 }
+      gold: { uint: 305419896 }
+      lives_be: { uint: 3 }
+  - name: all_zero
+    feature_bytes: "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+    expect:
+      score4: { uint: 0 }
+      vel_x: { int: 0 }
+      vel_y: { int: 0 }
+      timer: { uint: 0 }
+      gold: { uint: 0 }
+      lives_be: { uint: 0 }
+  - name: bcd_maximum
+    # score4: bytes 99 99 -> 99*100 + 99 = 9999 (bcd16le maximum)
+    # vel_x i16le: 00 80 -> 0x8000 -> -32768 (i16 minimum)
+    # vel_y i16be: 7F FF -> 0x7FFF -> 32767 (i16 maximum)
+    # timer: FF FF -> 65535
+    # gold u32le: FF FF FF FF -> 4294967295 (u32 max, no sign extension)
+    # lives_be u32be: FF FF FF FF -> 4294967295
+    feature_bytes: "99 99 00 00 00 80 7F FF 00 00 00 00 FF FF 00 00 FF FF FF FF FF FF FF FF"
+    expect:
+      score4: { uint: 9999 }
+      vel_x: { int: -32768 }
+      vel_y: { int: 32767 }
+      timer: { uint: 65535 }
+      gold: { uint: 4294967295 }
+      lives_be: { uint: 4294967295 }
+  - name: negative_velocities
+    # vel_x i16le: 9C FF -> 0xFF9C -> -100
+    # vel_y i16be: FF 9C -> 0xFF9C -> -100
+    # score4: 01 00 -> 0*100 + 1 = 1
+    # gold u32le: 01 00 00 00 -> 1 ; lives_be: 00 00 00 01 -> 1
+    # timer: 01 00 -> 1
+    feature_bytes: "01 00 00 00 9C FF FF 9C 00 00 00 00 01 00 00 00 01 00 00 00 00 00 00 01"
+    expect:
+      score4: { uint: 1 }
+      vel_x: { int: -100 }
+      vel_y: { int: -100 }
+      timer: { uint: 1 }
+      gold: { uint: 1 }
+      lives_be: { uint: 1 }
+  - name: endian_asymmetry_32bit
+    # gold u32le: 01 02 03 04 -> 0x04030201 = 67305985
+    # lives_be u32be: 01 02 03 04 -> 0x01020304 = 16909060
+    # (identical byte string, different endianness -> different values)
+    # score4: 23 01 -> 1*100 + 23 = 123
+    # vel_x: 05 00 -> 5 ; vel_y: 00 05 -> 5 ; timer: 3C 00 -> 60
+    feature_bytes: "23 01 00 00 05 00 00 05 00 00 00 00 3C 00 00 00 01 02 03 04 01 02 03 04"
+    expect:
+      score4: { uint: 123 }
+      vel_x: { int: 5 }
+      vel_y: { int: 5 }
+      timer: { uint: 60 }
+      gold: { uint: 67305985 }
+      lives_be: { uint: 16909060 }
+  - name: sign_boundary_32bit_context
+    # gold u32le: 00 00 00 80 -> 0x80000000 = 2147483648 (u32: NO sign ext)
+    # lives_be u32be: 80 00 00 00 -> 0x80000000 = 2147483648
+    # vel_x i16le: FF 7F -> 0x7FFF -> 32767 ; vel_y i16be: 80 00 -> -32768
+    # score4: 50 09 -> 9*100 + 50 = 950 ; timer: 10 27 -> 0x2710 = 10000
+    feature_bytes: "50 09 00 00 FF 7F 80 00 00 00 00 00 10 27 00 00 00 00 00 80 80 00 00 00"
+    expect:
+      score4: { uint: 950 }
+      vel_x: { int: 32767 }
+      vel_y: { int: -32768 }
+      timer: { uint: 10000 }
+      gold: { uint: 2147483648 }
+      lives_be: { uint: 2147483648 }
+  - name: bcd_digit_order
+    # score4: bytes 05 21 -> low pair 0x05=5, high pair 0x21=21
+    #   -> 21*100 + 5 = 2105 (pins the little-endian digit-pair order)
+    # vel_x: FE FF -> -2 ; vel_y: FF FE -> -2
+    # gold: E8 03 00 00 -> 1000 ; lives_be: 00 00 03 E8 -> 0x03E8 = 1000
+    # timer: 05 00 -> 5
+    feature_bytes: "05 21 00 00 FE FF FF FE 00 00 00 00 05 00 00 00 E8 03 00 00 00 00 03 E8"
+    expect:
+      score4: { uint: 2105 }
+      vel_x: { int: -2 }
+      vel_y: { int: -2 }
+      timer: { uint: 5 }
+      gold: { uint: 1000 }
+      lives_be: { uint: 1000 }
+  - name: mid_range_values
+    # score4: 42 07 -> 7*100 + 42 = 742
+    # vel_x: 2C 01 -> 0x012C = 300 ; vel_y: 01 2C -> 0x012C = 300
+    # gold: 40 42 0F 00 -> 0x000F4240 = 1000000
+    # lives_be: 00 0F 42 40 -> 0x000F4240 = 1000000
+    # timer: B8 0B -> 0x0BB8 = 3000
+    feature_bytes: "42 07 00 00 2C 01 01 2C 00 00 00 00 B8 0B 00 00 40 42 0F 00 00 0F 42 40"
+    expect:
+      score4: { uint: 742 }
+      vel_x: { int: 300 }
+      vel_y: { int: 300 }
+      timer: { uint: 3000 }
+      gold: { uint: 1000000 }
+      lives_be: { uint: 1000000 }
