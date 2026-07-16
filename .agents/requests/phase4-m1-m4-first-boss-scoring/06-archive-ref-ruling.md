@@ -39,6 +39,10 @@ on 2026-07-16.
    same `archive_ref`. With wall time inside the hash, a retried or repeated
    checkpoint of byte-identical state mints a new ref — exactly the anomaly
    observation 1 reports ("a different ref while file bytes are identical").
+   (Byte-identical files also presuppose deterministic compression: files
+   > 4 MiB are hashed as their zstd-3 output, deterministic for fixed input
+   and level — a property the existing archive-determinism test already
+   relies on; this ruling adds no new assumption there.)
 4. **Test/production divergence.** The archive-determinism test only passes
    because tests inject a fixed Clock (confirmed in
    `crates/scorer-service/tests/common/mod.rs:37-39` and
@@ -64,9 +68,13 @@ on 2026-07-16.
 ## Mechanism (state-scorer picks; both compliant with the ruling)
 
 - **(a) Preferred: remove `created_unix_ms` from `MANIFEST.json`
-  entirely.** Provenance wall time moves outside the hashed blob — e.g.
-  into the orchestrator's checkpoint record, or an unhashed sidecar file
-  that is *not* listed in `files[]`. Keeps the existing hash rule
+  entirely.** Provenance wall time moves outside the hashed blob — e.g. a
+  new field in the orchestrator's checkpoint record (its `CheckpointV1`
+  carries no wall-clock field today, so this is an addition, not a move to
+  an existing slot), or an unhashed sidecar file that is *not* listed in
+  `files[]`. Nothing currently consumes this provenance data, so where it
+  lands — or whether it is kept at all — is state-scorer's call. Keeps the
+  existing hash rule
   ("MANIFEST.json bytes ‖ each file's bytes in `files[]` order, verbatim")
   untouched.
 - **(b) Rejected variant, named so nobody reinvents it:** keep the field
