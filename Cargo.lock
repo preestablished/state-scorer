@@ -1592,6 +1592,7 @@ dependencies = [
  "scorer-features",
  "scorer-novelty",
  "scorer-proto",
+ "serde",
  "serde_json",
  "serde_yaml",
  "tempfile",

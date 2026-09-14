@@ -6,6 +6,7 @@
 
 pub mod compile;
 pub mod decode;
+pub mod encode;
 pub mod predicate;
 pub mod schema;
 
@@ -15,6 +16,7 @@ use smallvec::SmallVec;
 
 pub use compile::{compile, parse_feature_map, MapError, Warning};
 pub use decode::{decode, DecodeError, DecodedState};
+pub use encode::{encode, EncodeError};
 pub use predicate::{compute_validity, Bytecode, PredDoc, PredError};
 
 /// Index into `CompiledFeatureMap::fields` (canonical map order).

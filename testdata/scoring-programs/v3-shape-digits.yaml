@@ -1,0 +1,29 @@
+# SYNTHETIC FIXTURE (interim-goal plan WP1, per-digit mirror of the REAL
+# private scoring program v3 shape as delivered by plan 2, 2026-09-13): the
+# score is a per-digit array (one u8 per decimal digit), and the shaping is
+# TWO identity terms, weight 10 on the ten-thousands digit and weight 1 on
+# the thousands digit, whose sum is floor(score / 1000) ≤ 99.
+# Bound rule (DOMAIN-based, not type-based — the digits are 0..9 by
+# construction of the per-digit array): 10 × 9 + 1 × 9 = 99 ≤ 100 = ½ × 200.
+# Stage names, points, order, requires chain, penalties and goal name mirror
+# the real program; predicates are over this synthetic map.
+schema_version: 1
+kind: scoring-program
+meta: { name: v3-shape-digits, feature_map: v3-shape, version: 1 }
+stages:
+  monotone: true
+  list:
+    - { name: capacity_upgrade,  points: 200, when: { feature: max_health,      op: ge,      value: 4 } }
+    - { name: equipment_upgrade, points: 200, when: { feature: equipment_latch, op: bit_set, bit: 0 } }
+    - { name: first_boss,        points: 400, when: { feature: midboss_latch,   op: ne,      value: 0 } }
+    - { name: world1_boss,       points: 400, when: { feature: boss_latch,      op: ne,      value: 0 },
+        requires: [first_boss] }
+    - { name: world1_clear,      points: 800, when: { feature: stage_clear,     op: ne,      value: 0 },
+        requires: [world1_boss] }
+shaping:
+  - { name: score_progress_10k, weight: 10, expr: { feature: score_d10k, reduce: identity } }
+  - { name: score_progress_1k,  weight: 1,  expr: { feature: score_d1k,  reduce: identity } }
+penalties:
+  - { name: dead,      when: { all: [ { feature: health, op: eq, value: 0 }, { feature: game_mode, op: eq, value: 3 } ] }, action: prune }
+  - { name: game_over, when: { feature: game_mode, op: eq, value: 9 }, action: prune }
+goal: { name: world1_clear_reached, predicate: { feature: stage_clear, op: ne, value: 0 } }

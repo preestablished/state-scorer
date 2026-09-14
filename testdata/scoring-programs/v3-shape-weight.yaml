@@ -1,0 +1,30 @@
+# SYNTHETIC FIXTURE (interim-goal plan WP1, decision K1 ALTERNATIVE): the
+# score counter contributes as a weight-1 identity SHAPING term; milestone
+# points are scaled above the counter's type maximum.
+# Bound invariant (tested): 1 × max(score_total) = 65535 < 100000 = min milestone.
+# This form requires the counter to be a SINGLE NON-WRAPPING slice whose
+# type maximum is below the smallest milestone's points — `score_total`
+# (u16le, non-wrapping up to 65535, v3-shape-weight only). It does NOT hold
+# for `score_lo` (bcd16le, wraps to 0 every 10,000 points — review finding
+# B-I1): a wrapping counter used this way would regress the shaping term at
+# every rollover.
+schema_version: 1
+kind: scoring-program
+meta: { name: v3-shape-weight, feature_map: v3-shape, version: 1 }
+stages:
+  monotone: true
+  list:
+    - { name: capacity_upgrade, points: 100000, when: { feature: max_health,      op: ge,      value: 4 } }
+    - { name: equipment,        points: 100000, when: { feature: equipment_latch, op: bit_set, bit: 0 } }
+    - { name: first_boss,       points: 200000, when: { feature: midboss_latch,   op: ne,      value: 0 } }
+    - { name: world1_boss,      points: 300000, when: { feature: boss_latch,      op: ne,      value: 0 },
+        requires: [first_boss] }
+    - { name: world1_clear,     points: 400000, when: { feature: stage_clear,     op: ne,      value: 0 },
+        requires: [world1_boss] }
+shaping:
+  - { name: score_points, weight: 1, expr: { feature: score_total, reduce: identity } }
+penalties:
+  - { name: dead_in_level, when: { all: [ { feature: health, op: eq, value: 0 }, { feature: game_mode, op: eq, value: 3 } ] }, action: prune }
+  - { name: game_over,     when: { feature: game_mode, op: eq, value: 9 }, action: prune }
+  - { name: timer_expired, when: { all: [ { feature: timer,  op: eq, value: 0 }, { feature: game_mode, op: eq, value: 3 } ] }, action: prune }
+goal: { name: world1_clear, predicate: { feature: stage_clear, op: ne, value: 0 } }

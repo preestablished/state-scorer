@@ -2,6 +2,11 @@
 
 use std::path::PathBuf;
 
+/// Max items per ScoreBatch (API.md §1.1: 256). Single definition shared by
+/// `Config::default()` and `trajeval::MAX_CHUNK` (the client-side chunk
+/// size), so the two limits cannot silently drift apart.
+pub const MAX_BATCH: usize = 256;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// gRPC listen address (API.md: 0.0.0.0:7440).
@@ -27,7 +32,7 @@ impl Default for Config {
             grpc_addr: "0.0.0.0:7440".parse().expect("static addr"),
             http_addr: "0.0.0.0:7441".parse().expect("static addr"),
             data_dir: PathBuf::from("./data"),
-            max_batch: 256,
+            max_batch: MAX_BATCH,
             max_inflight_batches: 4,
             batch_dedup_window: 1024,
             max_replay_items: 4096,
