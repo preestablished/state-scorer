@@ -93,16 +93,31 @@ They contain hashes, the build string, counts, stage names and verdicts
 only. The private per-frame reports were written to `$PR/evidence/` and
 are not committed.
 
-Note: these three files were produced at build `b6662ad`, before the
-`trajeval` evidence schema gained `program_warning_count`,
+Note: these three files were produced at build `b6662ad`, under evidence
+`schema_version: 1`. They predate `program_warning_count`,
 `layout_hash_declared`, `shaping_names`, `ladder_rung_count`,
-`labeled_frame_count` and `evaluated_frame_count`. The older keys these
-files carry instead — `layout_hash`, `program_warnings`, `capture_count` —
-remain readable: `layout_hash` deserializes into `layout_hash_declared` via
-a serde alias, `capture_count` is kept as a field in its own right, and the
-five fields these files lack default to `0` / empty rather than failing to
-parse (read the pre-rename files as-is; they are not re-run or edited to
-add the newer fields).
+`labeled_frame_count` and `evaluated_frame_count`, and carry the older keys
+`layout_hash`, `program_warnings` and `capture_count` instead. They are
+committed as-is and are never re-run, re-parsed or edited: `trajeval` reads
+its own evidence output only as text (for the redaction assertions in
+`tests/trajeval.rs`), never deserializes it back into `Evidence`, so these
+three files staying on the v1 shape carries no compatibility burden.
+
+Following the thermo-nuclear code quality review (finding I1), the
+`Evidence`/`EvidenceProperty` types dropped `Deserialize` entirely — along
+with the `#[serde(alias = "layout_hash")]` and five `#[serde(default)]`
+annotations that existed only to keep pre-rename files parseable under a
+code path nothing took — and `capture_count` (a duplicate of
+`evaluated_frame_count` under its historical name) was deleted outright.
+Per finding I6, each property's free-text `detail` string was replaced by
+typed `counts` (ordered `(name, integer)` pairs, e.g. `checked_pairs`,
+`prune_labels`, `shaping_distinct_values`) and `notes` (closed-set flags,
+e.g. `no_shaping`); the evidence file's `properties[].detail` field is
+`properties[].counts` / `properties[].notes` from this schema forward. Both
+changes are shape-incompatible with v1, so `schema_version` moved to `2`
+for every run after b6662ad. The `summary()` human-readable line is
+unchanged — it renders `counts`/`notes` in the same `key: value, ...`
+order `detail` used to carry.
 
 ## Commands (paths replaced by their `$PR`-relative form)
 

@@ -17,6 +17,7 @@ use scorer_proto::pb;
 use scorer_proto::StateScorer;
 
 use crate::config::Config;
+use crate::hex;
 use crate::registry::{ExperimentContext, Registry};
 
 pub struct ScorerService {
@@ -767,11 +768,5 @@ fn map_archive_err(e: scorer_archive::ArchiveError) -> Status {
         DataLoss(d) => Status::data_loss(d),
         BadFormat(d) => Status::data_loss(format!("bad archive format: {d}")),
         Io { path, source } => Status::internal(format!("io at {}: {source}", path.display())),
-    }
-}
-
-mod hex {
-    pub fn encode_upper_lower(b: &[u8]) -> String {
-        b.iter().map(|x| format!("{x:02x}")).collect()
     }
 }

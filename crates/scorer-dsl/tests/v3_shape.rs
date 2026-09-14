@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use scorer_dsl::{compile_program, evaluate, CompiledScoringProgram, Evaluation, ProgramError};
 use scorer_features::{
-    compile, compute_validity, decode, parse_feature_map, CompiledFeatureMap, DecodeError,
+    compile, compute_validity, decode, encode, parse_feature_map, CompiledFeatureMap, DecodeError,
     ExtractRange, FeatureValue, PredError,
 };
 
@@ -110,51 +110,43 @@ impl Default for State {
     }
 }
 
-/// One decimal digit-pair (0..=99) packed as a BCD byte.
-fn bcd8(val: u8) -> u8 {
-    debug_assert!(val <= 99);
-    ((val / 10) << 4) | (val % 10)
-}
-
-/// bcd16le: value = pair(hi) * 100 + pair(lo); returns (lo_byte, hi_byte).
-fn bcd16(val: u16) -> (u8, u8) {
-    debug_assert!(val <= 9999);
-    let lo = bcd8((val % 100) as u8);
-    let hi = bcd8((val / 100) as u8);
-    (lo, hi)
-}
-
 impl State {
-    fn bytes(&self) -> Vec<u8> {
-        let mut b = vec![0u8; TOTAL_LEN];
-        b[0] = self.game_mode;
-        b[1] = self.area_id;
-        b[2..4].copy_from_slice(&self.room_id.to_le_bytes());
-        b[4..6].copy_from_slice(&self.player_x.to_le_bytes());
-        b[6..8].copy_from_slice(&self.player_y.to_le_bytes());
-        b[8] = self.health;
-        b[9] = self.max_health;
-        b[10] = self.lives;
-        let (lo, hi) = bcd16(self.score_lo);
-        b[11] = lo;
-        b[12] = hi;
-        b[13] = bcd8(self.score_hi);
-        b[14..16].copy_from_slice(&self.timer.to_le_bytes());
-        b[16] = self.equipment_latch;
-        b[17] = self.midboss_latch;
-        b[18] = self.boss_latch;
-        b[19] = self.stage_clear;
-        b[20] = self.credits_flag;
-        b[21] = self.score_hi_u8;
-        b[22] = self.score_d10k;
-        b[23] = self.score_d1k;
-        b[24..26].copy_from_slice(&self.score_total.to_le_bytes());
-        b
+    /// Decoded values in map order (thermo-nuclear review S4: encoded via
+    /// `scorer_features::encode`, the production inverse of `decode`,
+    /// rather than a hand-written twin of it).
+    fn values(&self) -> Vec<i64> {
+        vec![
+            self.game_mode as i64,
+            self.area_id as i64,
+            self.room_id as i64,
+            self.player_x as i64,
+            self.player_y as i64,
+            self.health as i64,
+            self.max_health as i64,
+            self.lives as i64,
+            self.score_lo as i64,
+            self.score_hi as i64,
+            self.timer as i64,
+            self.equipment_latch as i64,
+            self.midboss_latch as i64,
+            self.boss_latch as i64,
+            self.stage_clear as i64,
+            self.credits_flag as i64,
+            self.score_hi_u8 as i64,
+            self.score_d10k as i64,
+            self.score_d1k as i64,
+            self.score_total as i64,
+        ]
+    }
+
+    fn bytes(&self, map: &CompiledFeatureMap) -> Vec<u8> {
+        let order: Vec<String> = map.fields.iter().map(|f| f.name.clone()).collect();
+        encode(map, &order, &self.values()).expect("v3-shape fixture State encodes")
     }
 }
 
 fn eval_state(map: &CompiledFeatureMap, program: &CompiledScoringProgram, s: State) -> Evaluation {
-    let decoded = decode(map, &s.bytes()).unwrap();
+    let decoded = decode(map, &s.bytes(map)).unwrap();
     let validity = compute_validity(map, &decoded);
     evaluate(program, &decoded, &validity)
 }
@@ -611,7 +603,7 @@ fn bcd_score_decodes_digit_order() {
     // bytes [0x34, 0x12] at score_lo (bcd16le) decode to
     // pair(0x12)*100 + pair(0x34) = 12*100 + 34 = 1234. score_hi 0x07 -> 7.
     let map = load_map();
-    let mut b = State::default().bytes();
+    let mut b = State::default().bytes(&map);
     b[11] = 0x34;
     b[12] = 0x12;
     b[13] = 0x07;
@@ -625,7 +617,7 @@ fn bcd_score_invalid_nibble_errors_item() {
     // A bad nibble in score_lo's low byte fails the WHOLE decode (R2), not
     // just that one feature.
     let map = load_map();
-    let mut b = State::default().bytes();
+    let mut b = State::default().bytes(&map);
     b[11] = 0xA0;
     let err = decode(&map, &b).unwrap_err();
     assert_eq!(

@@ -70,35 +70,34 @@ pub struct FrameEval {
     pub item_error: Option<String>,
 }
 
+/// Per-frame scalars/identity for [`FrameEval::from_components`], grouped so
+/// the constructor takes one borrow instead of five positional parameters
+/// (thermo-nuclear review I4).
+pub struct FrameFacts {
+    pub capture_id: String,
+    pub frame_index: u64,
+    pub progress_score: f64,
+    pub prune: bool,
+    pub goal_hit: bool,
+}
+
 impl FrameEval {
     /// Reduce a component breakdown (name, value, unlocked) — the shape both
     /// `Evaluation.components` and `ScoreResult.component_breakdown` share.
     /// `stage_names` is the program's artifact-order stage list; names
     /// starting with `ladder_prefix` are rungs, excluded from
     /// `highest_milestone`.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// Callers must ensure component names are distinct; `trajeval::run`
+    /// enforces this at load (over `program.component_names()`, which is
+    /// exactly stages + shaping + penalties), so this pure reduction does
+    /// not re-check it.
     pub fn from_components<'a>(
-        capture_id: impl Into<String>,
-        frame_index: u64,
+        facts: FrameFacts,
         stage_names: &[String],
         components: impl IntoIterator<Item = (&'a str, f64, bool)>,
-        progress_score: f64,
-        prune: bool,
-        goal_hit: bool,
         ladder_prefix: Option<&str>,
     ) -> FrameEval {
-        // Collected once so a cheap collision guard can look at every name
-        // before the classification loop consumes the iterator.
-        let components: Vec<(&str, f64, bool)> = components.into_iter().collect();
-        debug_assert!(
-            {
-                let mut seen = std::collections::BTreeSet::new();
-                components.iter().all(|(n, _, _)| seen.insert(*n))
-            },
-            "component name collision: a shaping or penalty term shares a name with a \
-             stage (or another component), which from_components would silently \
-             misclassify as a permanently-held stage"
-        );
         let mut stage_score = 0.0;
         let mut shaping_score = 0.0;
         let mut held: Vec<String> = Vec::new();
@@ -124,15 +123,15 @@ impl FrameEval {
         });
         let highest_milestone = held.iter().rfind(|n| !is_rung(n, ladder_prefix)).cloned();
         FrameEval {
-            capture_id: capture_id.into(),
-            frame_index,
+            capture_id: facts.capture_id,
+            frame_index: facts.frame_index,
             stage_score,
-            progress_score,
+            progress_score: facts.progress_score,
             shaping_score,
             held_stages: held,
             highest_milestone,
-            prune,
-            goal_hit,
+            prune: facts.prune,
+            goal_hit: facts.goal_hit,
             item_error: None,
         }
     }
@@ -147,15 +146,17 @@ impl FrameEval {
     ) -> FrameEval {
         let stage_names = program.stage_names();
         FrameEval::from_components(
-            capture_id,
-            frame_index,
+            FrameFacts {
+                capture_id: capture_id.into(),
+                frame_index,
+                progress_score: eval.progress_score,
+                prune: eval.prune,
+                goal_hit: eval.goal_hit,
+            },
             &stage_names,
             eval.components
                 .iter()
                 .map(|c| (c.name.as_str(), c.value, c.unlocked)),
-            eval.progress_score,
-            eval.prune,
-            eval.goal_hit,
             ladder_prefix,
         )
     }
@@ -203,8 +204,13 @@ pub struct PropertyResult {
     pub violations: usize,
     /// First violation: (frame_index, reason). Names/scores only.
     pub first: Option<(u64, String)>,
-    /// Informational detail (counts, `no_shaping`, …).
-    pub detail: Option<String>,
+    /// Informational counts, stable keys, insertion order (e.g.
+    /// `checked_pairs`, `prune_labels`, `shaping_distinct_values`). Numeric
+    /// by construction, so this field cannot carry a name or a decoded
+    /// value (thermo-nuclear review I6).
+    pub counts: Vec<(&'static str, i64)>,
+    /// Non-numeric state flags, from a closed set (e.g. `no_shaping`).
+    pub notes: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -279,7 +285,8 @@ struct Acc {
     name: &'static str,
     violations: usize,
     first: Option<(u64, String)>,
-    detail: Option<String>,
+    counts: Vec<(&'static str, i64)>,
+    notes: Vec<&'static str>,
 }
 
 impl Acc {
@@ -288,7 +295,8 @@ impl Acc {
             name,
             violations: 0,
             first: None,
-            detail: None,
+            counts: Vec::new(),
+            notes: Vec::new(),
         }
     }
     fn violate(&mut self, frame: u64, reason: impl FnOnce() -> String) {
@@ -297,34 +305,83 @@ impl Acc {
             self.first = Some((frame, reason()));
         }
     }
+    /// Record one informational count, in insertion order (rendered by
+    /// `trajeval::summary` in the same order).
+    fn count(&mut self, key: &'static str, value: i64) {
+        self.counts.push((key, value));
+    }
+    /// Record one non-numeric state flag (e.g. `no_shaping`).
+    fn note(&mut self, note: &'static str) {
+        self.notes.push(note);
+    }
     fn finish(self) -> PropertyResult {
         PropertyResult {
             name: self.name,
             pass: self.violations == 0,
             violations: self.violations,
             first: self.first,
-            detail: self.detail,
+            counts: self.counts,
+            notes: self.notes,
         }
     }
 }
 
-/// Run every property over the joined (label, eval) sequence.
-///
-/// `labels` and `evals` are expected in the same order (the evaluator
-/// joins them on `capture_id`); `join_complete` reports any disagreement
-/// and the remaining properties run over the common prefix.
-pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Verdict {
-    let prefix = spec.ladder_prefix.as_deref();
-    let n = labels.len().min(evals.len());
+/// The common (labels, evals, spec) view every property reads.
+struct Joined<'a> {
+    labels: &'a [FrameLabel],
+    evals: &'a [FrameEval],
+    n: usize,
+    prefix: Option<&'a str>,
+    spec: &'a CheckSpec,
+}
 
-    // -- join_complete -------------------------------------------------------
-    let mut join = Acc::new("join_complete");
+impl<'a> Joined<'a> {
+    fn new(labels: &'a [FrameLabel], evals: &'a [FrameEval], spec: &'a CheckSpec) -> Joined<'a> {
+        Joined {
+            labels,
+            evals,
+            n: labels.len().min(evals.len()),
+            prefix: spec.ladder_prefix.as_deref(),
+            spec,
+        }
+    }
+
+    /// A pair `(i, i+1)` is "checked" for score monotonicity when both
+    /// frames scored and, on a sibling, both are labeled alive (K3).
+    fn checked_pair(&self, i: usize) -> bool {
+        let (l0, l1) = (&self.labels[i], &self.labels[i + 1]);
+        let (e0, e1) = (&self.evals[i], &self.evals[i + 1]);
+        if e0.item_error.is_some() || e1.item_error.is_some() {
+            return false;
+        }
+        match self.spec.kind {
+            TrajectoryKind::Main => true,
+            TrajectoryKind::Sibling => !l0.prune && !l1.prune,
+        }
+    }
+
+    /// Frames the engine actually scored (no item error), over the common
+    /// prefix `0..n`.
+    fn scored(&self) -> impl Iterator<Item = &'a FrameEval> {
+        self.evals[..self.n]
+            .iter()
+            .filter(|e| e.item_error.is_none())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Properties (one free function each, over the shared `Joined` view)
+// ---------------------------------------------------------------------------
+
+fn join_complete(j: &Joined<'_>) -> PropertyResult {
+    let (labels, evals, n) = (j.labels, j.evals, j.n);
+    let mut acc = Acc::new("join_complete");
     if labels.len() != evals.len() {
         // A real frame index (the first labeled one) rather than a literal
         // `0`, which is a valid frame index in most traces and would read
         // as "the trouble is at frame 0" for a whole-file condition.
         let at = labels.first().map(|l| l.frame_index).unwrap_or(0);
-        join.violate(at, || {
+        acc.violate(at, || {
             format!(
                 "{} labeled frames but {} evaluations",
                 labels.len(),
@@ -335,14 +392,14 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
     for i in 0..n {
         let (l, e) = (&labels[i], &evals[i]);
         if l.capture_id != e.capture_id {
-            join.violate(l.frame_index, || {
+            acc.violate(l.frame_index, || {
                 format!(
                     "capture_id order differs at position {i}: label {:?} vs eval {:?}",
                     l.capture_id, e.capture_id
                 )
             });
         } else if l.frame_index != e.frame_index {
-            join.violate(l.frame_index, || {
+            acc.violate(l.frame_index, || {
                 format!(
                     "capture {:?}: frame_index {} in labels vs {} in evaluations",
                     l.capture_id, l.frame_index, e.frame_index
@@ -350,7 +407,7 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
             });
         }
         if i > 0 && labels[i - 1].frame_index >= l.frame_index {
-            join.violate(l.frame_index, || {
+            acc.violate(l.frame_index, || {
                 format!(
                     "frame_index not strictly increasing: {} then {}",
                     labels[i - 1].frame_index,
@@ -359,135 +416,112 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
             });
         }
     }
-    join.detail = Some(format!(
-        "frames: {n}, labels: {}, evals: {}",
-        labels.len(),
-        evals.len()
-    ));
+    acc.count("frames", n as i64);
+    acc.count("labels", labels.len() as i64);
+    acc.count("evals", evals.len() as i64);
     if n == 0 {
-        join.violate(0, || "no (label, evaluation) pairs to check".to_string());
+        acc.violate(0, || "no (label, evaluation) pairs to check".to_string());
     }
+    acc.finish()
+}
 
-    // -- no_item_errors --------------------------------------------------------
-    let mut errs = Acc::new("no_item_errors");
-    for e in &evals[..n] {
+fn no_item_errors(j: &Joined<'_>) -> PropertyResult {
+    let mut acc = Acc::new("no_item_errors");
+    for e in &j.evals[..j.n] {
         if let Some(kind) = &e.item_error {
             // Report the frame index only: `capture_id` is input-derived
             // data and `kind` must already be a bare kind (never a decoded
             // value or feature name) since this reason lands in the
             // committed evidence file's `first_reason`.
-            errs.violate(e.frame_index, || kind.clone());
+            acc.violate(e.frame_index, || kind.clone());
         }
     }
+    acc.finish()
+}
 
-    // A pair is "checked" for score monotonicity when both frames scored
-    // and, on a sibling, both are labeled alive (decision K3).
-    let checked_pair = |i: usize| -> bool {
-        let (l0, l1) = (&labels[i], &labels[i + 1]);
-        let (e0, e1) = (&evals[i], &evals[i + 1]);
-        if e0.item_error.is_some() || e1.item_error.is_some() {
-            return false;
-        }
-        match spec.kind {
-            TrajectoryKind::Main => true,
-            TrajectoryKind::Sibling => !l0.prune && !l1.prune,
-        }
-    };
-
-    // -- stage_monotone -------------------------------------------------------
-    let mut stage_mono = Acc::new("stage_monotone");
+/// One monotonicity property (replaces two copy-pasted loops, thermo-nuclear
+/// review I3): scans every `checked_pair`, comparing `get(eval)` frame to
+/// frame. Returns the accumulator (not yet `finish`ed) so
+/// `progress_monotone_over_alive` can add its main-only checks before
+/// finishing, plus the number of checked pairs.
+fn monotone(
+    j: &Joined<'_>,
+    name: &'static str,
+    field: &'static str,
+    get: fn(&FrameEval) -> f64,
+) -> (Acc, usize) {
+    let mut acc = Acc::new(name);
     let mut checked_pairs = 0usize;
-    for i in 0..n.saturating_sub(1) {
-        if !checked_pair(i) {
+    for i in 0..j.n.saturating_sub(1) {
+        if !j.checked_pair(i) {
             continue;
         }
         checked_pairs += 1;
-        let (e0, e1) = (&evals[i], &evals[i + 1]);
-        if e1.stage_score < e0.stage_score {
-            stage_mono.violate(e1.frame_index, || {
-                format!(
-                    "stage_score {} -> {} (frames {} -> {})",
-                    e0.stage_score, e1.stage_score, e0.frame_index, e1.frame_index
-                )
+        let (e0, e1) = (&j.evals[i], &j.evals[i + 1]);
+        let (v0, v1) = (get(e0), get(e1));
+        if v1 < v0 {
+            let (f0, f1) = (e0.frame_index, e1.frame_index);
+            acc.violate(e1.frame_index, || {
+                format!("{field} {v0} -> {v1} (frames {f0} -> {f1})")
             });
         }
     }
-    stage_mono.detail = Some(format!("checked_pairs: {checked_pairs}"));
+    acc.count("checked_pairs", checked_pairs as i64);
+    (acc, checked_pairs)
+}
 
-    // -- progress_monotone_over_alive ----------------------------------------
-    let mut prog_mono = Acc::new("progress_monotone_over_alive");
-    // Counted in this loop (not borrowed from `stage_monotone`'s
-    // `checked_pairs`): correct today only because both loops share the
-    // same `checked_pair` filter, which need not remain true forever.
-    let mut prog_pairs = 0usize;
-    for i in 0..n.saturating_sub(1) {
-        if !checked_pair(i) {
-            continue;
-        }
-        prog_pairs += 1;
-        let (e0, e1) = (&evals[i], &evals[i + 1]);
-        if e1.progress_score < e0.progress_score {
-            prog_mono.violate(e1.frame_index, || {
+/// The MAIN-only extra checks on `progress_monotone_over_alive`: the score
+/// must end above where it started, and (when the program has shaping) the
+/// shaping term must actually move at least once.
+fn main_only_progress_checks(j: &Joined<'_>, acc: &mut Acc) {
+    if j.spec.kind != TrajectoryKind::Main {
+        return;
+    }
+    let scored: Vec<&FrameEval> = j.scored().collect();
+    if let (Some(first), Some(last)) = (scored.first(), scored.last()) {
+        if scored.len() >= 2 && last.progress_score <= first.progress_score {
+            let (fp, lp) = (first.progress_score, last.progress_score);
+            acc.violate(last.frame_index, || {
                 format!(
-                    "progress_score {} -> {} (frames {} -> {})",
-                    e0.progress_score, e1.progress_score, e0.frame_index, e1.frame_index
+                    "progress_score at the last frame ({lp}) is not above the first frame ({fp})"
                 )
             });
         }
+        acc.count("first_progress", first.progress_score as i64);
+        acc.count("last_progress", last.progress_score as i64);
     }
-    let scored: Vec<&FrameEval> = evals[..n]
-        .iter()
-        .filter(|e| e.item_error.is_none())
-        .collect();
-    let mut prog_detail: Vec<String> = vec![format!("checked_pairs: {prog_pairs}")];
-    if spec.kind == TrajectoryKind::Main {
-        if let (Some(first), Some(last)) = (scored.first(), scored.last()) {
-            if scored.len() >= 2 && last.progress_score <= first.progress_score {
-                prog_mono.violate(last.frame_index, || {
-                    format!(
-                        "progress_score at the last frame ({}) is not above the first frame ({})",
-                        last.progress_score, first.progress_score
-                    )
-                });
-            }
-            prog_detail.push(format!(
-                "first_progress: {}, last_progress: {}",
-                first.progress_score, last.progress_score
-            ));
+    if j.spec.has_shaping {
+        // Normalise -0.0 to 0.0 first: `to_bits()` would otherwise count
+        // them as two distinct values, letting a numerically constant
+        // shaping term look exercised.
+        let key = |v: f64| (if v == 0.0 { 0.0f64 } else { v }).to_bits();
+        let distinct: BTreeSet<u64> = scored.iter().map(|e| key(e.shaping_score)).collect();
+        acc.count("shaping_distinct_values", distinct.len() as i64);
+        if scored.len() >= 2 && distinct.len() < 2 {
+            let f = scored[scored.len() - 1].frame_index;
+            acc.violate(f, || {
+                "shaping_score never changes across the trajectory (score term not exercised)"
+                    .to_string()
+            });
         }
-        if spec.has_shaping {
-            // Normalise -0.0 to 0.0 first: `to_bits()` would otherwise
-            // count them as two distinct values, letting a numerically
-            // constant shaping term look exercised.
-            let key = |v: f64| (if v == 0.0 { 0.0f64 } else { v }).to_bits();
-            let distinct: BTreeSet<u64> = scored.iter().map(|e| key(e.shaping_score)).collect();
-            prog_detail.push(format!("shaping_distinct_values: {}", distinct.len()));
-            if scored.len() >= 2 && distinct.len() < 2 {
-                let f = scored[scored.len() - 1].frame_index;
-                prog_mono.violate(f, || {
-                    "shaping_score never changes across the trajectory (score term not exercised)"
-                        .to_string()
-                });
-            }
-        } else {
-            prog_detail.push("no_shaping".to_string());
-        }
+    } else {
+        acc.note("no_shaping");
     }
-    prog_mono.detail = Some(prog_detail.join(", "));
+}
 
-    // -- strict_increase_at_transition ---------------------------------------
-    // Any stage that newly becomes active (a set difference on
-    // `active_stages`, rungs excluded) must come with a strictly higher
-    // stage score, on both kinds. Driven off the SET of newly-active
-    // stages rather than a change in `expected_highest_stage`: keying off
-    // the highest label alone misses a stage that unlocks while a
-    // later-ordered stage already holds (its unlock never changes the
-    // "highest" field, so it would otherwise go unchecked).
-    let mut strict = Acc::new("strict_increase_at_transition");
+/// Any stage that newly becomes active (a set difference on
+/// `active_stages`, rungs excluded) must come with a strictly higher
+/// stage score, on both kinds. Driven off the SET of newly-active stages
+/// rather than a change in `expected_highest_stage`: keying off the
+/// highest label alone misses a stage that unlocks while a later-ordered
+/// stage already holds (its unlock never changes the "highest" field, so
+/// it would otherwise go unchecked).
+fn strict_increase_at_transition(j: &Joined<'_>) -> PropertyResult {
+    let mut acc = Acc::new("strict_increase_at_transition");
     let mut transitions = 0usize;
-    for i in 0..n.saturating_sub(1) {
-        let (l0, l1) = (&labels[i], &labels[i + 1]);
-        let (e0, e1) = (&evals[i], &evals[i + 1]);
+    for i in 0..j.n.saturating_sub(1) {
+        let (l0, l1) = (&j.labels[i], &j.labels[i + 1]);
+        let (e0, e1) = (&j.evals[i], &j.evals[i + 1]);
         if e0.item_error.is_some() || e1.item_error.is_some() {
             continue;
         }
@@ -496,14 +530,14 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
         let newly: Vec<&str> = a1
             .difference(&a0)
             .copied()
-            .filter(|s| !is_rung(s, prefix))
+            .filter(|s| !is_rung(s, j.prefix))
             .collect();
         if newly.is_empty() {
             continue;
         }
         transitions += 1;
         if e1.stage_score <= e0.stage_score {
-            strict.violate(e1.frame_index, || {
+            acc.violate(e1.frame_index, || {
                 format!(
                     "stages {newly:?} newly active but stage_score {} -> {}",
                     e0.stage_score, e1.stage_score
@@ -511,13 +545,15 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
             });
         }
     }
-    strict.detail = Some(format!("transitions: {transitions}"));
+    acc.count("transitions", transitions as i64);
+    acc.finish()
+}
 
-    // -- active_stages_match --------------------------------------------------
-    let mut active = Acc::new("active_stages_match");
+fn active_stages_match(j: &Joined<'_>) -> PropertyResult {
+    let mut acc = Acc::new("active_stages_match");
     let mut frames_with_stage = 0usize;
-    for i in 0..n {
-        let (l, e) = (&labels[i], &evals[i]);
+    for i in 0..j.n {
+        let (l, e) = (&j.labels[i], &j.evals[i]);
         if e.item_error.is_some() {
             continue;
         }
@@ -529,85 +565,99 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
             .active_stages
             .iter()
             .map(String::as_str)
-            .filter(|s| !is_rung(s, prefix))
+            .filter(|s| !is_rung(s, j.prefix))
             .collect();
         let es: Vec<&str> = e
             .held_stages
             .iter()
             .map(String::as_str)
-            .filter(|s| !is_rung(s, prefix))
+            .filter(|s| !is_rung(s, j.prefix))
             .collect();
         if !es.is_empty() {
             frames_with_stage += 1;
         }
         if ls != es {
-            active.violate(l.frame_index, || format!("label {:?} vs held {:?}", ls, es));
+            acc.violate(l.frame_index, || format!("label {:?} vs held {:?}", ls, es));
         }
     }
-    active.detail = Some(format!("frames_with_any_stage: {frames_with_stage}"));
+    acc.count("frames_with_any_stage", frames_with_stage as i64);
+    acc.finish()
+}
 
-    // -- highest_milestone_match ---------------------------------------------
-    let mut highest = Acc::new("highest_milestone_match");
-    for i in 0..n {
-        let (l, e) = (&labels[i], &evals[i]);
+fn highest_milestone_match(j: &Joined<'_>) -> PropertyResult {
+    let mut acc = Acc::new("highest_milestone_match");
+    for i in 0..j.n {
+        let (l, e) = (&j.labels[i], &j.evals[i]);
         if e.item_error.is_some() {
             continue;
         }
-        let want = label_highest_milestone(l, prefix);
+        let want = label_highest_milestone(l, j.prefix);
         let got = e.highest_milestone.as_deref().unwrap_or(ROOT);
         if want != got {
-            highest.violate(l.frame_index, || format!("label {want:?} vs eval {got:?}"));
+            acc.violate(l.frame_index, || format!("label {want:?} vs eval {got:?}"));
         }
     }
+    acc.finish()
+}
 
-    // -- first_boss_coverage_match -------------------------------------------
-    let mut fbc = Acc::new("first_boss_coverage_match");
+fn first_boss_coverage_match(j: &Joined<'_>) -> PropertyResult {
+    let mut acc = Acc::new("first_boss_coverage_match");
     let mut covered = 0usize;
-    if !spec.stage_names.iter().any(|s| s == &spec.coverage_stage) {
+    if !j
+        .spec
+        .stage_names
+        .iter()
+        .any(|s| s == &j.spec.coverage_stage)
+    {
         // A misconfigured coverage_stage is an input error, not a scorer
         // disagreement: report it once, at frame 0, rather than letting
         // every frame silently compare against `false`.
-        fbc.violate(0, || {
+        acc.violate(0, || {
             format!(
                 "coverage_stage {:?} is not one of stage_names {:?}",
-                spec.coverage_stage, spec.stage_names
+                j.spec.coverage_stage, j.spec.stage_names
             )
         });
     }
-    for i in 0..n {
-        let (l, e) = (&labels[i], &evals[i]);
+    for i in 0..j.n {
+        let (l, e) = (&j.labels[i], &j.evals[i]);
         if e.item_error.is_some() {
             continue;
         }
         let held = e
             .held_stages
             .iter()
-            .any(|s| s == spec.coverage_stage.as_str());
+            .any(|s| s == j.spec.coverage_stage.as_str());
         if held {
             covered += 1;
         }
         if l.first_boss_coverage != held {
-            fbc.violate(l.frame_index, || {
+            acc.violate(l.frame_index, || {
                 format!(
                     "label first_boss_coverage {} vs {} held {}",
-                    l.first_boss_coverage, spec.coverage_stage, held
+                    l.first_boss_coverage, j.spec.coverage_stage, held
                 )
             });
         }
     }
-    fbc.detail = Some(format!("frames_with_first_boss: {covered}"));
+    acc.count("frames_with_first_boss", covered as i64);
+    acc.finish()
+}
 
-    // -- prune_iff_label -------------------------------------------------------
-    // Counting convention (kept consistent with `goal_iff_label` below):
-    // label-derived counts (`prune_labels`, `goal_labels`) are counted
-    // unconditionally; eval-derived counts (`covered` above,
-    // `frames_with_any_stage`) are counted only on scored frames (after
-    // the `item_error` guard) — so the two kinds of count are never
-    // silently comparable across a run with item errors.
-    let mut prune = Acc::new("prune_iff_label");
+// Counting convention (kept consistent between `prune_iff_label` and
+// `goal_iff_label`): label-derived counts (`prune_labels`, `goal_labels`)
+// are counted unconditionally; eval-derived counts (`covered` above,
+// `frames_with_any_stage`) are counted only on scored frames (after the
+// `item_error` guard) — so the two kinds of count are never silently
+// comparable across a run with item errors. Both properties keep their own
+// unfiltered loop rather than sharing `Joined::scored`, since their
+// label-side counts must run before that guard.
+
+fn prune_iff_label(j: &Joined<'_>) -> PropertyResult {
+    let mut acc = Acc::new("prune_iff_label");
     let mut prune_labels = 0usize;
-    for i in 0..n {
-        let (l, e) = (&labels[i], &evals[i]);
+    for i in 0..j.n {
+        let (l, e) = (&j.labels[i], &j.evals[i]);
         if l.prune {
             prune_labels += 1;
         }
@@ -615,22 +665,24 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
             continue;
         }
         if l.prune != e.prune {
-            prune.violate(l.frame_index, || {
+            acc.violate(l.frame_index, || {
                 format!("label prune {} vs eval prune {}", l.prune, e.prune)
             });
         }
     }
-    prune.detail = Some(format!("prune_labels: {prune_labels}"));
+    acc.count("prune_labels", prune_labels as i64);
+    acc.finish()
+}
 
-    // -- goal_iff_label ---------------------------------------------------------
-    let mut goal = Acc::new("goal_iff_label");
+fn goal_iff_label(j: &Joined<'_>) -> PropertyResult {
+    let mut acc = Acc::new("goal_iff_label");
     let mut goal_labels = 0usize;
-    for i in 0..n {
-        let (l, e) = (&labels[i], &evals[i]);
+    for i in 0..j.n {
+        let (l, e) = (&j.labels[i], &j.evals[i]);
         if l.goal {
             goal_labels += 1;
-            if spec.kind == TrajectoryKind::Sibling {
-                goal.violate(l.frame_index, || {
+            if j.spec.kind == TrajectoryKind::Sibling {
+                acc.violate(l.frame_index, || {
                     "sibling_has_goal_label: a negative trajectory must never label goal"
                         .to_string()
                 });
@@ -641,35 +693,43 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
             continue;
         }
         if l.goal != e.goal_hit {
-            goal.violate(l.frame_index, || {
+            acc.violate(l.frame_index, || {
                 format!("label goal {} vs eval goal_hit {}", l.goal, e.goal_hit)
             });
         }
     }
-    goal.detail = Some(format!("goal_labels: {goal_labels}"));
+    acc.count("goal_labels", goal_labels as i64);
+    acc.finish()
+}
 
+/// Run every property over the joined (label, eval) sequence.
+///
+/// `labels` and `evals` are expected in the same order (the evaluator
+/// joins them on `capture_id`); `join_complete` reports any disagreement
+/// and the remaining properties run over the common prefix.
+///
+/// The order and count of `properties` always matches [`PROPERTY_NAMES`];
+/// `crates/scorer-dsl/tests/trajectory_checker.rs` asserts this so the
+/// contract is checked at test time, not by a production panic.
+pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Verdict {
+    let j = Joined::new(labels, evals, spec);
+    let (stage_mono, _) = monotone(&j, "stage_monotone", "stage_score", |e| e.stage_score);
+    let (mut prog_mono, _) = monotone(&j, "progress_monotone_over_alive", "progress_score", |e| {
+        e.progress_score
+    });
+    main_only_progress_checks(&j, &mut prog_mono);
     let properties = vec![
-        join.finish(),
-        errs.finish(),
+        join_complete(&j),
+        no_item_errors(&j),
         stage_mono.finish(),
         prog_mono.finish(),
-        strict.finish(),
-        active.finish(),
-        highest.finish(),
-        fbc.finish(),
-        prune.finish(),
-        goal.finish(),
+        strict_increase_at_transition(&j),
+        active_stages_match(&j),
+        highest_milestone_match(&j),
+        first_boss_coverage_match(&j),
+        prune_iff_label(&j),
+        goal_iff_label(&j),
     ];
-    // `zip` alone stops at the shorter side, so a `properties` vec shorter
-    // than `PROPERTY_NAMES` would still pass a zipped check; assert the
-    // lengths match too, unconditionally (this hard check, unlike the
-    // debug_assert below, also runs in the release binary that produces
-    // committed evidence).
-    assert_eq!(properties.len(), PROPERTY_NAMES.len());
-    debug_assert!(properties
-        .iter()
-        .zip(PROPERTY_NAMES.iter())
-        .all(|(p, n)| p.name == *n));
     let pass = properties.iter().all(|p| p.pass);
     Verdict { properties, pass }
 }

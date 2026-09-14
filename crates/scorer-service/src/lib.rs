@@ -18,3 +18,11 @@ pub use service::ScorerService;
 pub fn version_string() -> String {
     format!("{}+{}", env!("CARGO_PKG_VERSION"), env!("SCORER_GIT_SHA"))
 }
+
+/// Shared byte-to-hex helper (used by `service` and `trajeval`), hoisted
+/// here so the crate has exactly one instead of a private copy per module.
+pub(crate) mod hex {
+    pub fn encode_upper_lower(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+}

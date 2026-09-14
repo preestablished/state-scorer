@@ -3,8 +3,14 @@
 //! WP2.
 
 use scorer_dsl::trajectory::{
-    check, validate_label, CheckSpec, FrameEval, FrameLabel, TrajectoryKind, Verdict,
+    check, validate_label, CheckSpec, FrameEval, FrameFacts, FrameLabel, TrajectoryKind, Verdict,
+    PROPERTY_NAMES,
 };
+
+/// Look up a numeric count by key (insertion-ordered `Vec`, not a map).
+fn count(p: &scorer_dsl::trajectory::PropertyResult, key: &str) -> Option<i64> {
+    p.counts.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
 
 fn label(i: u64, active: &[&str], highest: &str, prune: bool, goal: bool, fbc: bool) -> FrameLabel {
     FrameLabel {
@@ -140,17 +146,10 @@ fn main_all_properties_pass_on_consistent_input() {
     assert!(v.pass, "{:?}", failing(&v));
     assert_eq!(v.properties.len(), 10);
     let pm = v.property("progress_monotone_over_alive").unwrap();
-    assert!(pm
-        .detail
-        .as_deref()
-        .unwrap()
-        .contains("shaping_distinct_values: 3"));
+    assert_eq!(count(pm, "shaping_distinct_values"), Some(3));
     assert_eq!(
-        v.property("strict_increase_at_transition")
-            .unwrap()
-            .detail
-            .as_deref(),
-        Some("transitions: 3")
+        v.property("strict_increase_at_transition").unwrap().counts,
+        vec![("transitions", 3)]
     );
 }
 
@@ -209,8 +208,8 @@ fn sibling_ignores_post_game_over_regression() {
     let v = check(&labels, &evals, &spec(TrajectoryKind::Sibling, false));
     assert!(v.pass, "{:?}", failing(&v));
     assert_eq!(
-        v.property("stage_monotone").unwrap().detail.as_deref(),
-        Some("checked_pairs: 0")
+        v.property("stage_monotone").unwrap().counts,
+        vec![("checked_pairs", 0)]
     );
     // The same sequence as a MAIN trajectory regresses (every pair is checked).
     let v = check(&labels, &evals, &spec(TrajectoryKind::Main, false));
@@ -228,8 +227,8 @@ fn main_allows_in_level_death_prune_labels_when_score_holds() {
     let v = check(&labels, &evals, &spec(TrajectoryKind::Main, true));
     assert!(v.pass, "{:?}", failing(&v));
     assert_eq!(
-        v.property("prune_iff_label").unwrap().detail.as_deref(),
-        Some("prune_labels: 1")
+        v.property("prune_iff_label").unwrap().counts,
+        vec![("prune_labels", 1)]
     );
 }
 
@@ -384,11 +383,7 @@ fn main_requires_progress_to_rise_and_shaping_to_move() {
     let p = v.property("progress_monotone_over_alive").unwrap();
     assert!(!p.pass);
     assert_eq!(p.violations, 2, "{p:?}"); // not above first + shaping flat
-    assert!(p
-        .detail
-        .as_deref()
-        .unwrap()
-        .contains("shaping_distinct_values: 1"));
+    assert_eq!(count(p, "shaping_distinct_values"), Some(1));
 
     // without shaping the distinct-values sub-check records no_shaping
     let evals = vec![
@@ -402,7 +397,7 @@ fn main_requires_progress_to_rise_and_shaping_to_move() {
     let v = check(&labels, &evals, &spec(TrajectoryKind::Main, false));
     let p = v.property("progress_monotone_over_alive").unwrap();
     assert!(p.pass, "{p:?}");
-    assert!(p.detail.as_deref().unwrap().contains("no_shaping"));
+    assert!(p.notes.contains(&"no_shaping"));
 }
 
 #[test]
@@ -510,13 +505,15 @@ fn from_components_reduces_stage_shaping_and_highest_milestone() {
         ("dead", 0.0, false),
     ];
     let fe = FrameEval::from_components(
-        "cap-1",
-        45,
+        FrameFacts {
+            capture_id: "cap-1".to_string(),
+            frame_index: 45,
+            progress_score: 1444.0,
+            prune: false,
+            goal_hit: false,
+        },
         &stage_names,
         components.iter().map(|(n, v, u)| (*n, *v, *u)),
-        1444.0,
-        false,
-        false,
         Some("score_"),
     );
     assert_eq!(fe.stage_score, 210.0);
@@ -525,4 +522,19 @@ fn from_components_reduces_stage_shaping_and_highest_milestone() {
     assert_eq!(fe.held_stages, ["score_1k", "first_boss"]);
     assert_eq!(fe.highest_milestone.as_deref(), Some("first_boss"));
     assert!(fe.item_error.is_none());
+}
+
+#[test]
+fn property_names_match_check_assembly_order() {
+    // `check`'s hand-built `properties` vec must agree with `PROPERTY_NAMES`
+    // in both length and order (thermo-nuclear review I3: this used to be a
+    // production `assert_eq!`/`debug_assert!` pair inside `check` itself;
+    // it belongs here instead).
+    let v = check(&[], &[], &spec(TrajectoryKind::Main, true));
+    assert_eq!(v.properties.len(), PROPERTY_NAMES.len());
+    assert!(v
+        .properties
+        .iter()
+        .zip(PROPERTY_NAMES.iter())
+        .all(|(p, n)| p.name == *n));
 }

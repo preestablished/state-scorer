@@ -12,12 +12,30 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use scorer_archive::FixedClock;
+use scorer_features::{compile, encode, parse_feature_map, CompiledFeatureMap, ExtractRange};
 use scorer_proto::StateScorerServer;
 use scorer_service::trajeval::{run, Args, Engine, Kind, Outcome, TrajevalError};
 use scorer_service::{Config, ScorerService};
 
 fn testdata() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata")
+}
+
+/// The v3-shape feature map, compiled once per bundle write so `Frame::bytes`
+/// can pack through the production `scorer_features::encode` (thermo-nuclear
+/// review S4) instead of a hand-written twin of it.
+fn v3_shape_map() -> CompiledFeatureMap {
+    let map_bytes = std::fs::read(testdata().join("feature-maps/v3-shape.yaml")).unwrap();
+    let doc = parse_feature_map(&map_bytes).unwrap();
+    let ranges = vec![ExtractRange {
+        region: "wram".into(),
+        layout_version: 1,
+        offset: 0,
+        len: TOTAL_LEN as u32,
+    }];
+    let (map, warnings) = compile(&doc, &map_bytes, &ranges, None).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    map
 }
 
 // ---------------------------------------------------------------------------
@@ -93,38 +111,14 @@ fn fr() -> Frame {
     }
 }
 
-fn bcd(v: u32) -> u8 {
-    assert!(v < 100);
-    (((v / 10) as u8) << 4) | (v % 10) as u8
-}
-
 impl Frame {
-    fn bytes(&self) -> Vec<u8> {
-        let mut b = vec![0u8; TOTAL_LEN];
-        b[0] = self.mode;
-        b[1] = self.area;
-        b[2..4].copy_from_slice(&self.room.to_le_bytes());
-        b[4..6].copy_from_slice(&self.x.to_le_bytes());
-        b[6..8].copy_from_slice(&self.y.to_le_bytes());
-        b[8] = self.health;
-        b[9] = self.max_health;
-        b[10] = self.lives;
-        let lo = self.score % 10000;
-        b[11] = bcd(lo % 100);
-        b[12] = bcd(lo / 100);
-        b[13] = bcd(self.score / 10000);
-        b[14..16].copy_from_slice(&self.timer.to_le_bytes());
-        b[16] = self.equip;
-        b[17] = self.midboss;
-        b[18] = self.boss;
-        b[19] = self.clear;
-        b[20] = self.credits;
-        b[21] = (self.score / 10000) as u8;
-        b[22] = ((self.score / 10000) % 10) as u8;
-        b[23] = ((self.score / 1000) % 10) as u8;
-        // Whole score as a non-wrapping u16le counter (v3-shape-weight
-        // only); `main_frames()`'s max score is 12500, well under u16::MAX.
-        b[24..26].copy_from_slice(&(self.score as u16).to_le_bytes());
+    /// thermo-nuclear review S4: encoded via `scorer_features::encode`, the
+    /// production inverse of `decode`, rather than a hand-written twin of
+    /// it. `bad_bcd` patches the raw byte AFTER encoding — the encoder
+    /// cannot itself emit an invalid BCD nibble.
+    fn bytes(&self, map: &CompiledFeatureMap) -> Vec<u8> {
+        let order: Vec<String> = map.fields.iter().map(|f| f.name.clone()).collect();
+        let mut b = encode(map, &order, &self.values()).expect("v3-shape frame encodes");
         if self.bad_bcd {
             b[11] = 0xA0;
         }
@@ -477,10 +471,11 @@ fn write_bundle(frames: &[Frame], flavor: Flavor, session: &str, tamper_layout: 
     let mut index = String::new();
     let mut trace = String::new();
     let order: Vec<&str> = FIELD_ORDER.to_vec();
+    let feature_map = v3_shape_map();
     for (i, f) in frames.iter().enumerate() {
         let frame_index = 12 + 45 * i as u64;
         let capture_id = format!("host-{session}-{frame_index:07}");
-        let bytes = f.bytes();
+        let bytes = f.bytes(&feature_map);
         let rel = format!("artifacts/feature-bytes/{capture_id}.bin");
         std::fs::write(host.join(&rel), &bytes).unwrap();
         let row = serde_json::json!({
@@ -595,21 +590,14 @@ fn evidence_text(a: &Args) -> String {
 }
 
 fn shaping_distinct(o: &Outcome) -> usize {
-    let d = o
-        .verdict
+    o.verdict
         .property("progress_monotone_over_alive")
         .unwrap()
-        .detail
-        .clone()
-        .unwrap();
-    let key = "shaping_distinct_values: ";
-    let at = d.find(key).expect("shaping detail present") + key.len();
-    d[at..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse()
-        .unwrap()
+        .counts
+        .iter()
+        .find(|(k, _)| *k == "shaping_distinct_values")
+        .map(|(_, v)| *v as usize)
+        .expect("shaping_distinct_values present")
 }
 
 // ---------------------------------------------------------------------------
@@ -631,7 +619,7 @@ async fn synthetic_main_passes_inproc_and_grpc() {
             failing(&inproc)
         );
         assert_eq!(inproc.evidence.bytes_source, "raw");
-        assert_eq!(inproc.evidence.capture_count, main_frames().len());
+        assert_eq!(inproc.evidence.evaluated_frame_count, main_frames().len());
         assert!(inproc.evidence.scorer_build.contains('+'));
         let text = evidence_text(&a);
         assert!(
@@ -652,13 +640,8 @@ async fn synthetic_main_passes_inproc_and_grpc() {
         // the main trajectory carries one in-level death: prune labeled,
         // scores unaffected, allowed on kind=main
         assert_eq!(
-            inproc
-                .verdict
-                .property("prune_iff_label")
-                .unwrap()
-                .detail
-                .as_deref(),
-            Some("prune_labels: 1")
+            inproc.verdict.property("prune_iff_label").unwrap().counts,
+            vec![("prune_labels", 1)]
         );
         match flavor {
             Flavor::Weight => assert!(shaping_distinct(&inproc) >= 2),
@@ -666,10 +649,8 @@ async fn synthetic_main_passes_inproc_and_grpc() {
                 .verdict
                 .property("progress_monotone_over_alive")
                 .unwrap()
-                .detail
-                .as_deref()
-                .unwrap()
-                .contains("no_shaping")),
+                .notes
+                .contains(&"no_shaping")),
         }
     }
 }
@@ -722,20 +703,12 @@ async fn synthetic_death_sibling_passes() {
         .unwrap();
     assert!(o.verdict.pass, "{:?}", failing(&o));
     assert_eq!(
-        o.verdict
-            .property("prune_iff_label")
-            .unwrap()
-            .detail
-            .as_deref(),
-        Some("prune_labels: 5")
+        o.verdict.property("prune_iff_label").unwrap().counts,
+        vec![("prune_labels", 5)]
     );
     assert_eq!(
-        o.verdict
-            .property("goal_iff_label")
-            .unwrap()
-            .detail
-            .as_deref(),
-        Some("goal_labels: 0")
+        o.verdict.property("goal_iff_label").unwrap().counts,
+        vec![("goal_labels", 0)]
     );
 
     // The same trace as a MAIN trajectory fails: the game-over score reset
@@ -761,14 +734,10 @@ async fn synthetic_timer_sibling_passes() {
             .await
             .unwrap();
         assert!(o.verdict.pass, "{flavor:?}: {:?}", failing(&o));
-        let expected = if flavor.has_timer_penalty() { 3 } else { 2 };
+        let expected: i64 = if flavor.has_timer_penalty() { 3 } else { 2 };
         assert_eq!(
-            o.verdict
-                .property("prune_iff_label")
-                .unwrap()
-                .detail
-                .as_deref(),
-            Some(format!("prune_labels: {expected}").as_str()),
+            o.verdict.property("prune_iff_label").unwrap().counts,
+            vec![("prune_labels", expected)],
             "{flavor:?}"
         );
     }
