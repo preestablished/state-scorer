@@ -7,6 +7,7 @@
 //! `scorer_features::predicate` and is re-exported here.
 
 pub mod program;
+pub mod trajectory;
 
 pub use program::{
     compile_program, evaluate, CompiledScoringProgram, CompiledStage, ComponentScore, Evaluation,

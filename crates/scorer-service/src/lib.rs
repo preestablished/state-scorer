@@ -8,6 +8,7 @@ pub mod http;
 pub mod registry;
 pub mod service;
 pub mod stats;
+pub mod trajeval;
 
 pub use config::Config;
 pub use registry::{ExperimentContext, Registry};

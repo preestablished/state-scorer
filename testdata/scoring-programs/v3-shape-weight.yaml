@@ -1,0 +1,26 @@
+# SYNTHETIC FIXTURE (interim-goal plan WP1, decision K1 ALTERNATIVE): the
+# score counter contributes as a weight-1 identity SHAPING term; milestone
+# points are scaled above the counter's type maximum.
+# Bound invariant (tested): 1 × max(score_lo) = 9999 < 10000 = min milestone.
+# This form is only valid when the counter's maximum is bounded by its TYPE
+# (bcd16le ≤ 9999, u16le ≤ 65535); it does not hold for an unbounded slice.
+schema_version: 1
+kind: scoring-program
+meta: { name: v3-shape-weight, feature_map: v3-shape, version: 1 }
+stages:
+  monotone: true
+  list:
+    - { name: capacity_upgrade, points: 10000, when: { feature: max_health,      op: ge,      value: 4 } }
+    - { name: equipment,        points: 10000, when: { feature: equipment_latch, op: bit_set, bit: 0 } }
+    - { name: first_boss,       points: 20000, when: { feature: midboss_latch,   op: ne,      value: 0 } }
+    - { name: world1_boss,      points: 30000, when: { feature: boss_latch,      op: ne,      value: 0 },
+        requires: [first_boss] }
+    - { name: world1_clear,     points: 40000, when: { feature: stage_clear,     op: ne,      value: 0 },
+        requires: [world1_boss] }
+shaping:
+  - { name: score_points, weight: 1, expr: { feature: score_lo, reduce: identity } }
+penalties:
+  - { name: dead_in_level, when: { all: [ { feature: health, op: eq, value: 0 }, { feature: game_mode, op: eq, value: 3 } ] }, action: prune }
+  - { name: game_over,     when: { feature: game_mode, op: eq, value: 9 }, action: prune }
+  - { name: timer_expired, when: { all: [ { feature: timer,  op: eq, value: 0 }, { feature: game_mode, op: eq, value: 3 } ] }, action: prune }
+goal: { name: world1_clear, predicate: { feature: stage_clear, op: ne, value: 0 } }

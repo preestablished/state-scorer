@@ -1,0 +1,32 @@
+# SYNTHETIC FIXTURE (interim-goal plan WP1, decision K1 PRIMARY): the score
+# counter contributes through a THRESHOLD LADDER of stages. Artifact order
+# convention: ladder rungs FIRST, milestones LAST, so Evaluation.stage (the
+# highest held 1-based index) names a milestone whenever one holds.
+# Bound invariant (tested): Σ points(score_*) = 90 < 100 = min milestone points.
+schema_version: 1
+kind: scoring-program
+meta: { name: v3-shape-ladder, feature_map: v3-shape, version: 1 }
+stages:
+  monotone: true
+  list:
+    - { name: score_1k,  points: 10, when: { feature: score_lo, op: ge, value: 1000 } }
+    - { name: score_2k,  points: 10, when: { feature: score_lo, op: ge, value: 2000 } }
+    - { name: score_3k,  points: 10, when: { feature: score_lo, op: ge, value: 3000 } }
+    - { name: score_4k,  points: 10, when: { feature: score_lo, op: ge, value: 4000 } }
+    - { name: score_5k,  points: 10, when: { feature: score_lo, op: ge, value: 5000 } }
+    - { name: score_6k,  points: 10, when: { feature: score_lo, op: ge, value: 6000 } }
+    - { name: score_7k,  points: 10, when: { feature: score_lo, op: ge, value: 7000 } }
+    - { name: score_8k,  points: 10, when: { feature: score_lo, op: ge, value: 8000 } }
+    - { name: score_10k, points: 10, when: { feature: score_hi, op: ge, value: 1 } }
+    - { name: capacity_upgrade, points: 100, when: { feature: max_health,      op: ge,      value: 4 } }
+    - { name: equipment,        points: 100, when: { feature: equipment_latch, op: bit_set, bit: 0 } }
+    - { name: first_boss,       points: 200, when: { feature: midboss_latch,   op: ne,      value: 0 } }
+    - { name: world1_boss,      points: 300, when: { feature: boss_latch,      op: ne,      value: 0 },
+        requires: [first_boss] }
+    - { name: world1_clear,     points: 400, when: { feature: stage_clear,     op: ne,      value: 0 },
+        requires: [world1_boss] }
+penalties:
+  - { name: dead_in_level, when: { all: [ { feature: health, op: eq, value: 0 }, { feature: game_mode, op: eq, value: 3 } ] }, action: prune }
+  - { name: game_over,     when: { feature: game_mode, op: eq, value: 9 }, action: prune }
+  - { name: timer_expired, when: { all: [ { feature: timer,  op: eq, value: 0 }, { feature: game_mode, op: eq, value: 3 } ] }, action: prune }
+goal: { name: world1_clear, predicate: { feature: stage_clear, op: ne, value: 0 } }

@@ -1,0 +1,24 @@
+# SYNTHETIC FIXTURE (interim-goal plan WP1, plan-2 decision D-B shape, binary
+# variant): weight-1 identity shaping on a one-byte u8 slice (max 255).
+# Bound rule: W × max_value(slice) ≤ ½ × min(stage.points):
+#   1 × 255 = 255 ≤ 300 = ½ × 600.
+schema_version: 1
+kind: scoring-program
+meta: { name: v3-shape-coarse-u8, feature_map: v3-shape, version: 1 }
+stages:
+  monotone: true
+  list:
+    - { name: capacity_upgrade, points: 600,  when: { feature: max_health,      op: ge,      value: 4 } }
+    - { name: equipment,        points: 600,  when: { feature: equipment_latch, op: bit_set, bit: 0 } }
+    - { name: first_boss,       points: 1200, when: { feature: midboss_latch,   op: ne,      value: 0 } }
+    - { name: world1_boss,      points: 1800, when: { feature: boss_latch,      op: ne,      value: 0 },
+        requires: [first_boss] }
+    - { name: world1_clear,     points: 2400, when: { feature: stage_clear,     op: ne,      value: 0 },
+        requires: [world1_boss] }
+shaping:
+  - { name: score_progress_u8, weight: 1, expr: { feature: score_hi_u8, reduce: identity } }
+penalties:
+  - { name: dead_in_level, when: { all: [ { feature: health, op: eq, value: 0 }, { feature: game_mode, op: eq, value: 3 } ] }, action: prune }
+  - { name: game_over,     when: { feature: game_mode, op: eq, value: 9 }, action: prune }
+  - { name: timer_expired, when: { all: [ { feature: timer,  op: eq, value: 0 }, { feature: game_mode, op: eq, value: 3 } ] }, action: prune }
+goal: { name: world1_clear, predicate: { feature: stage_clear, op: ne, value: 0 } }
