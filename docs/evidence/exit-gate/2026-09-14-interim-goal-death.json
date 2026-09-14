@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "kind": "trajeval-evidence",
+  "scorer_build": "0.1.0+b6662ad",
+  "engine": "grpc",
+  "trajectory_kind": "sibling",
+  "ladder_prefix": "score_",
+  "bytes_source": "raw",
+  "feature_map_hash": "blake3:b811fabc28f7daddce8dd44b011bec0e788adc5fa8a76de4e67fd266534081a4",
+  "program_hash": "blake3:b11b07420d75b87ce57c0e1901fa9f2e39cef5a03d5f3c7f6a58a8dbc564f0da",
+  "layout_hash": "blake3:39b8946911334bb7f07d17b6e6cecf955661d7ac9ff4d8bb57a54e4be58f231a",
+  "layout_file_hash": "blake3:eca9372c6bb3ec3d655d06cd8dd01a9ee06608254b3827dbc5a39fdbc04a92f2",
+  "captures_hash": "blake3:cf04bda23099b6c82072ac4c6a9eb7b9cb7fb16a3245bca0a1474a4cd26e8457",
+  "trace_hash": "blake3:0964eede6a2e4d0ee85fa812d588616298f0208c0417b7a9cb815c03cd94bb82",
+  "feature_bytes_len": 27,
+  "capture_count": 262,
+  "stage_names": [
+    "capacity_upgrade",
+    "equipment_upgrade",
+    "first_boss",
+    "world1_boss",
+    "world1_clear"
+  ],
+  "map_warning_count": 0,
+  "program_warnings": [],
+  "properties": [
+    {
+      "name": "join_complete",
+      "pass": true,
+      "violations": 0,
+      "first_frame": null,
+      "first_reason": null,
+      "detail": "frames: 262"
+    },
+    {
+      "name": "no_item_errors",
+      "pass": true,
+      "violations": 0,
+      "first_frame": null,
+      "first_reason": null,
+      "detail": null
+    },
+    {
+      "name": "stage_monotone",
+      "pass": true,
+      "violations": 0,
+      "first_frame": null,
+      "first_reason": null,
+      "detail": "checked_pairs: 194"
+    },
+    {
+      "name": "progress_monotone_over_alive",
+      "pass": true,
+      "violations": 0,
+      "first_frame": null,
+      "first_reason": null,
+      "detail": "checked_pairs: 194"
+    },
+    {
+      "name": "strict_increase_at_transition",
+      "pass": true,
+      "violations": 0,
+      "first_frame": null,
+      "first_reason": null,
+      "detail": "transitions: 0"
+    },
+    {
+      "name": "active_stages_match",
+      "pass": true,
+      "violations": 0,
+      "first_frame": null,
+      "first_reason": null,
+      "detail": null
+    },
+    {
+      "name": "highest_milestone_match",
+      "pass": true,
+      "violations": 0,
+      "first_frame": null,
+      "first_reason": null,
+      "detail": null
+    },
+    {
+      "name": "first_boss_coverage_match",
+      "pass": true,
+      "violations": 0,
+      "first_frame": null,
+      "first_reason": null,
+      "detail": "frames_with_first_boss: 0"
+    },
+    {
+      "name": "prune_iff_label",
+      "pass": true,
+      "violations": 0,
+      "first_frame": null,
+      "first_reason": null,
+      "detail": "prune_labels: 63"
+    },
+    {
+      "name": "goal_iff_label",
+      "pass": true,
+      "violations": 0,
+      "first_frame": null,
+      "first_reason": null,
+      "detail": "goal_labels: 0"
+    }
+  ],
+  "pass": true
+}

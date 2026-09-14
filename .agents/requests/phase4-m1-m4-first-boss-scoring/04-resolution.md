@@ -98,6 +98,48 @@ as the **single open exit-gate item**. Everything it needs is in place:
 `state-scorerd` binary, inline-bytes artifact loading, `docs/evidence/exit-gate/`
 reserved for corpus id + hashes.
 
+## Interim-goal exit-gate run (2026-09-14)
+
+Performed under plan `~/.agents/projects/state-scorer/plans/interim-goal-score-shaping-validation`
+(WP3) against reference-workload plan 2's handoff (2026-09-13, `main` @
+`3afde31`). Evidence: `docs/evidence/exit-gate/2026-09-14-interim-goal.md`
+(+ the three `-main/-death/-timer.json` evidence files beside it). Build
+`0.1.0+b6662ad`, engine grpc, `bytes_source: raw`; main 1302 / death 262 /
+timer 793 captures, every property PASS on all three.
+
+Gate-3 lines, verbatim from the evidence file:
+
+- Monotone stage scoring on the hand-played trajectory — **PROVEN**
+  (`stage_monotone` over all 1301 consecutive pairs; strict increases at
+  the `first_boss`, `world1_boss` and `world1_clear` transitions).
+- Score term: `progress_score` (stages + shaping `score_progress_10k` /
+  `score_progress_1k`) non-decreasing over every frame pair and strictly
+  higher at `session-end` than at the first frame — **PROVEN**
+  (property `progress_monotone_over_alive`; the shaping term takes 12
+  distinct values along the trajectory).
+- `prune` fires on every labeled death / game-over frame and on no alive
+  frame of the two negative trajectories, and on the main trajectory's
+  in-level death windows — **PROVEN** (`prune_iff_label`, 0 violations).
+- `goal_hit` fires only on the interim latch (world 1 cleared / world 2
+  reached): true on exactly the 151 labeled captures of the main
+  trajectory, never on a negative trajectory — **PROVEN** on this
+  trajectory (both directions).
+- `goal_hit` fires on credits — **UNDECLARABLE** (no credits-positive frame
+  exists; credits remains the Phase 8 goal).
+
+This closes the first half of request item 6 (the labeled-trajectory
+half of Phase 4 gate 3, in its interim form per reference-workload
+decision 2026-09-13). The corpus half — in-VM real-capture corpus and
+dedup/novelty evidence over real captures (`refwork-5tk`) — is still open
+and deferred by plan 2 (STOP #2 stack prerequisites); nothing here
+reopens it.
+
+Beads: this repo's beads database is not initialized (`bd create` →
+"database not initialized"), and the plan says not to `bd init` here;
+the reference-workload bead `refwork-5be` is to be commented by plan 2's
+executor with:
+`bd comment refwork-5be "state-scorer interim-goal run 2026-09-14: build 0.1.0+b6662ad, main/death/timer = PASS/PASS/PASS, evidence docs/evidence/exit-gate/2026-09-14-interim-goal.md"`.
+
 ## Spec observations (flagged, not forked)
 
 1. **`created_unix_ms` sits inside the `archive_ref` hash** (API.md §5): a

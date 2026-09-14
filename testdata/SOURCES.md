@@ -26,3 +26,13 @@ WP1); synthetic offsets; the shape mirrors reference-workload's private pair
 v3 (never its values); validated by the owner validator `cargo run -p
 refwork-featuremap -- validate <map> --scoring <program>` at
 reference-workload main @ 3afde31 on 2026-09-14 (exit 0 for all five pairs).
+
+## Interim-goal exit-gate run (2026-09-14)
+
+The real-offset pair v3 (reference-workload private bundle; map
+`blake3:b811fabc28f7daddce8dd44b011bec0e788adc5fa8a76de4e67fd266534081a4`, program
+`blake3:b11b07420d75b87ce57c0e1901fa9f2e39cef5a03d5f3c7f6a58a8dbc564f0da`) was evaluated at state-scorer
+`b6662ad` through a live `state-scorerd` by `trajeval --engine grpc`; the
+redacted record is `docs/evidence/exit-gate/2026-09-14-interim-goal.md`.
+The private pair is never vendored here: the `demo-game.yaml` pair above
+remains the placeholder and the `v3-shape` fixtures remain synthetic.
