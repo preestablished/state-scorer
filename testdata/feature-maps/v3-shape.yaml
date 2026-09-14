@@ -11,7 +11,8 @@
 #   health 8 | max_health 9 | lives 10 | score_lo 11..13 (bcd16le)
 #   score_hi 13 (bcd8) | timer 14..16 | equipment_latch 16 | midboss_latch 17
 #   boss_latch 18 | stage_clear 19 | credits_flag 20 | score_hi_u8 21
-#   score_d10k 22 | score_d1k 23            -> total_len 24
+#   score_d10k 22 | score_d1k 23 | score_total 24..26 (u16le)
+#                                            -> total_len 26
 schema_version: 1
 kind: feature-map
 meta:
@@ -190,5 +191,14 @@ features:
     type: u8
     semantics: counter
     description: "Thousands score digit (one byte per decimal digit, v3-shape-digits only)"
+    stability: stable
+    discretize: { kind: none }
+
+  - name: score_total
+    region: wram
+    offset: 24
+    type: u16le
+    semantics: counter
+    description: "Whole score as a binary counter (non-wrapping up to 65535; v3-shape-weight only)"
     stability: stable
     discretize: { kind: none }

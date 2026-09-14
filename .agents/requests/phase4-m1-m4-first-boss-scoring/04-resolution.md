@@ -91,6 +91,9 @@ operator window fine.
 
 ## Exit-gate evidence run (request item 6)
 
+*Superseded in part: see "Interim-goal exit-gate run (2026-09-14)" below;
+the corpus half remains open.*
+
 Not run — the real-capture corpus had not been handed off
 (`refwork-5tk` no-go pending operator approval; `refwork-20v` real-offset
 pair open). Per entry condition 2, M4 closes development-complete with this
@@ -116,7 +119,10 @@ Gate-3 lines, verbatim from the evidence file:
   `score_progress_1k`) non-decreasing over every frame pair and strictly
   higher at `session-end` than at the first frame — **PROVEN**
   (property `progress_monotone_over_alive`; the shaping term takes 12
-  distinct values along the trajectory).
+  distinct values along the trajectory). The shaping sum
+  `10·score_d10k + score_d1k` wraps at 100,000 points, so monotonicity of
+  the score term is proven for scores below 100,000 (the recorded
+  trajectory never exceeds it).
 - `prune` fires on every labeled death / game-over frame and on no alive
   frame of the two negative trajectories, and on the main trajectory's
   in-level death windows — **PROVEN** (`prune_iff_label`, 0 violations).

@@ -42,11 +42,29 @@ fn eval(
     }
 }
 
+/// Covers every stage name used anywhere in this file's hand-built
+/// label/eval fixtures, so the `coverage_stage` presence check never fires
+/// spuriously on a test that predates `CheckSpec::stage_names`.
+fn all_stage_names() -> Vec<String> {
+    [
+        "score_1k",
+        "score_2k",
+        "first_boss",
+        "world1_boss",
+        "world1_clear",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
 fn spec(kind: TrajectoryKind, has_shaping: bool) -> CheckSpec {
     CheckSpec {
         kind,
         ladder_prefix: Some("score_".into()),
         has_shaping,
+        stage_names: all_stage_names(),
+        coverage_stage: "first_boss".into(),
     }
 }
 
@@ -278,6 +296,8 @@ fn ladder_prefix_is_excluded_from_active_stage_comparison() {
         kind: TrajectoryKind::Main,
         ladder_prefix: None,
         has_shaping: false,
+        stage_names: all_stage_names(),
+        coverage_stage: "first_boss".into(),
     };
     let v = check(&labels, &evals, &no_prefix);
     assert!(!v.property("active_stages_match").unwrap().pass);
@@ -441,6 +461,23 @@ fn join_mismatch_is_reported() {
     labels[3].frame_index = labels[2].frame_index; // not strictly increasing
     let v = check(&labels, &evals, &spec(TrajectoryKind::Main, true));
     assert!(!v.property("join_complete").unwrap().pass);
+}
+
+#[test]
+fn empty_trajectory_fails_join_complete_rather_than_passing_vacuously() {
+    // Zero frames must not report "all ten properties PASS": that reading
+    // is a trap for any future caller of this pub `check` function.
+    let v = check(&[], &[], &spec(TrajectoryKind::Main, true));
+    assert!(!v.pass);
+    let p = v.property("join_complete").unwrap();
+    assert!(!p.pass);
+    assert_eq!(p.violations, 1);
+    assert!(p
+        .first
+        .as_ref()
+        .unwrap()
+        .1
+        .contains("no (label, evaluation) pairs"));
 }
 
 #[test]

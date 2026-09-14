@@ -3,20 +3,27 @@
 # convention: ladder rungs FIRST, milestones LAST, so Evaluation.stage (the
 # highest held 1-based index) names a milestone whenever one holds.
 # Bound invariant (tested): Σ points(score_*) = 90 < 100 = min milestone points.
+# Each rung score_1k..score_8k holds once the COMPOSED score (score_hi *
+# 10000 + score_lo) has passed its threshold: `score_hi >= 1` (any rollover
+# already happened) OR `score_lo >= N*1000` (still in the first 10,000).
+# Without the `score_hi >= 1` half, `score_lo` alone wraps to 0 at every
+# 10,000-point rollover and every already-earned rung would un-hold —
+# review finding B-I1. score_10k holds on `score_hi` alone, which is
+# already monotone (it only increments).
 schema_version: 1
 kind: scoring-program
 meta: { name: v3-shape-ladder, feature_map: v3-shape, version: 1 }
 stages:
   monotone: true
   list:
-    - { name: score_1k,  points: 10, when: { feature: score_lo, op: ge, value: 1000 } }
-    - { name: score_2k,  points: 10, when: { feature: score_lo, op: ge, value: 2000 } }
-    - { name: score_3k,  points: 10, when: { feature: score_lo, op: ge, value: 3000 } }
-    - { name: score_4k,  points: 10, when: { feature: score_lo, op: ge, value: 4000 } }
-    - { name: score_5k,  points: 10, when: { feature: score_lo, op: ge, value: 5000 } }
-    - { name: score_6k,  points: 10, when: { feature: score_lo, op: ge, value: 6000 } }
-    - { name: score_7k,  points: 10, when: { feature: score_lo, op: ge, value: 7000 } }
-    - { name: score_8k,  points: 10, when: { feature: score_lo, op: ge, value: 8000 } }
+    - { name: score_1k,  points: 10, when: { any: [ { feature: score_hi, op: ge, value: 1 }, { feature: score_lo, op: ge, value: 1000 } ] } }
+    - { name: score_2k,  points: 10, when: { any: [ { feature: score_hi, op: ge, value: 1 }, { feature: score_lo, op: ge, value: 2000 } ] } }
+    - { name: score_3k,  points: 10, when: { any: [ { feature: score_hi, op: ge, value: 1 }, { feature: score_lo, op: ge, value: 3000 } ] } }
+    - { name: score_4k,  points: 10, when: { any: [ { feature: score_hi, op: ge, value: 1 }, { feature: score_lo, op: ge, value: 4000 } ] } }
+    - { name: score_5k,  points: 10, when: { any: [ { feature: score_hi, op: ge, value: 1 }, { feature: score_lo, op: ge, value: 5000 } ] } }
+    - { name: score_6k,  points: 10, when: { any: [ { feature: score_hi, op: ge, value: 1 }, { feature: score_lo, op: ge, value: 6000 } ] } }
+    - { name: score_7k,  points: 10, when: { any: [ { feature: score_hi, op: ge, value: 1 }, { feature: score_lo, op: ge, value: 7000 } ] } }
+    - { name: score_8k,  points: 10, when: { any: [ { feature: score_hi, op: ge, value: 1 }, { feature: score_lo, op: ge, value: 8000 } ] } }
     - { name: score_10k, points: 10, when: { feature: score_hi, op: ge, value: 1 } }
     - { name: capacity_upgrade, points: 100, when: { feature: max_health,      op: ge,      value: 4 } }
     - { name: equipment,        points: 100, when: { feature: equipment_latch, op: bit_set, bit: 0 } }

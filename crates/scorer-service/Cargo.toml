@@ -9,6 +9,10 @@ description = "tonic server: experiment registry, batch pipeline, metrics, /heal
 name = "state-scorerd"
 path = "src/main.rs"
 
+[[bin]]
+name = "trajeval"
+path = "src/bin/trajeval.rs"
+
 [dependencies]
 scorer-proto = { workspace = true }
 scorer-features = { workspace = true }

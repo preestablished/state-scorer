@@ -19,16 +19,16 @@ fn testdata() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata")
 }
 
-const TOTAL_LEN: usize = 24;
+const TOTAL_LEN: usize = 26;
 
-/// Single contiguous range covering the whole 24-byte buffer 1:1 with the
+/// Single contiguous range covering the whole 26-byte buffer 1:1 with the
 /// fixture's authoring offsets.
 fn layout() -> Vec<ExtractRange> {
     vec![ExtractRange {
         region: "wram".into(),
         layout_version: 1,
         offset: 0,
-        len: 24,
+        len: 26,
     }]
 }
 
@@ -53,7 +53,7 @@ fn load(program_file: &str) -> (CompiledFeatureMap, CompiledScoringProgram, Vec<
 ///   health 8 | max_health 9 | lives 10 | score_lo 11..13 (bcd16le)
 ///   score_hi 13 (bcd8) | timer 14..16 | equipment_latch 16
 ///   midboss_latch 17 | boss_latch 18 | stage_clear 19 | credits_flag 20
-///   score_hi_u8 21 | score_d10k 22 | score_d1k 23
+///   score_hi_u8 21 | score_d10k 22 | score_d1k 23 | score_total 24..26 (u16le)
 #[derive(Clone, Copy)]
 struct State {
     game_mode: u8,
@@ -77,6 +77,8 @@ struct State {
     score_hi_u8: u8,
     score_d10k: u8,
     score_d1k: u8,
+    /// Whole score as a non-wrapping u16le counter (v3-shape-weight only).
+    score_total: u16,
 }
 
 impl Default for State {
@@ -87,6 +89,8 @@ impl Default for State {
             room_id: 0,
             player_x: 0,
             player_y: 0,
+            // health above capacity is deliberate: it keeps `capacity_upgrade`
+            // (`max_health ge 4`) locked in the default baseline.
             health: 5,
             max_health: 3,
             lives: 3,
@@ -101,6 +105,7 @@ impl Default for State {
             score_hi_u8: 0,
             score_d10k: 0,
             score_d1k: 0,
+            score_total: 0,
         }
     }
 }
@@ -143,6 +148,7 @@ impl State {
         b[21] = self.score_hi_u8;
         b[22] = self.score_d10k;
         b[23] = self.score_d1k;
+        b[24..26].copy_from_slice(&self.score_total.to_le_bytes());
         b
     }
 }
@@ -391,22 +397,22 @@ fn ladder_sum_below_min_milestone() {
 
 #[test]
 fn weight_bound_below_min_milestone() {
-    // 1 * max(score_lo) = 9999 < 10000 = min milestone points.
+    // 1 * max(score_total) = 65535 < 100000 = min milestone points.
     let (map, program, _) = load("v3-shape-weight.yaml");
     let w = program.shaping[0].2;
     let min_milestone = min_points(&program);
-    assert_eq!(w * 9999.0, 9999.0);
-    assert!(w * 9999.0 < min_milestone);
+    assert_eq!(w * 65535.0, 65535.0);
+    assert!(w * 65535.0 < min_milestone);
 
     let e = eval_state(
         &map,
         &program,
         State {
-            score_lo: 9999,
+            score_total: 65535,
             ..Default::default()
         },
     );
-    assert_eq!(e.progress_score, 9999.0);
+    assert_eq!(e.progress_score, 65535.0);
     assert_eq!(e.stage, 0);
 
     let e2 = eval_state(
@@ -417,8 +423,8 @@ fn weight_bound_below_min_milestone() {
             ..Default::default()
         },
     );
-    assert_eq!(e2.progress_score, 10000.0);
-    assert!(e2.progress_score > 9999.0);
+    assert_eq!(e2.progress_score, 100000.0);
+    assert!(e2.progress_score > 65535.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -483,10 +489,11 @@ fn requires_chain_gates_through_middle_link() {
 
 #[test]
 fn score_rises_monotone_and_bounded() {
-    // A rising score_lo sequence, then a final state with score_hi = 1
-    // (12 states total). No MILESTONE component ever unlocks along the
-    // way, `stage` stays within the 9-rung range, and progress is
-    // non-decreasing, topping out at the rung sum (90.0).
+    // A rising score_lo sequence, a 10,000-point rollover pair, then a
+    // final state with score_hi = 1 (14 states total). No MILESTONE
+    // component ever unlocks along the way, `stage` stays within the
+    // 9-rung range, and progress is non-decreasing, topping out at the
+    // rung sum (90.0).
     let (map, program, _) = load("v3-shape-ladder.yaml");
     let states = [
         State {
@@ -531,6 +538,20 @@ fn score_rises_monotone_and_bounded() {
         },
         State {
             score_lo: 8000,
+            ..Default::default()
+        },
+        // The physically adjacent 10,000-point rollover pair (review
+        // finding B-I1): score_lo wraps 9999 -> 0 while score_hi
+        // increments 0 -> 1. With the fixed ladder (each rung ORs in
+        // `score_hi >= 1`) this must not regress: all 9 rungs hold once
+        // score_hi >= 1, regardless of score_lo's wrapped value.
+        State {
+            score_lo: 9999,
+            ..Default::default()
+        },
+        State {
+            score_lo: 0,
+            score_hi: 1,
             ..Default::default()
         },
         State {

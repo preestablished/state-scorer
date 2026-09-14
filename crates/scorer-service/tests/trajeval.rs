@@ -24,8 +24,8 @@ fn testdata() -> PathBuf {
 // v3-shape packer (offsets documented in testdata/feature-maps/v3-shape.yaml)
 // ---------------------------------------------------------------------------
 
-const TOTAL_LEN: usize = 24;
-const FIELD_ORDER: [&str; 19] = [
+const TOTAL_LEN: usize = 26;
+const FIELD_ORDER: [&str; 20] = [
     "game_mode",
     "area_id",
     "room_id",
@@ -45,6 +45,7 @@ const FIELD_ORDER: [&str; 19] = [
     "score_hi_u8",
     "score_d10k",
     "score_d1k",
+    "score_total",
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -76,6 +77,8 @@ fn fr() -> Frame {
         room: 101,
         x: 40,
         y: 80,
+        // health above capacity is deliberate: it keeps `capacity_upgrade`
+        // (`max_health ge 4`) locked in the baseline.
         health: 5,
         max_health: 3,
         lives: 3,
@@ -119,6 +122,9 @@ impl Frame {
         b[21] = (self.score / 10000) as u8;
         b[22] = ((self.score / 10000) % 10) as u8;
         b[23] = ((self.score / 1000) % 10) as u8;
+        // Whole score as a non-wrapping u16le counter (v3-shape-weight
+        // only); `main_frames()`'s max score is 12500, well under u16::MAX.
+        b[24..26].copy_from_slice(&(self.score as u16).to_le_bytes());
         if self.bad_bcd {
             b[11] = 0xA0;
         }
@@ -147,6 +153,7 @@ impl Frame {
             (self.score / 10000) as i64,
             ((self.score / 10000) % 10) as i64,
             ((self.score / 1000) % 10) as i64,
+            self.score as i64,
         ]
     }
 }
@@ -196,8 +203,11 @@ struct Label {
 fn label_for(f: &Frame, flavor: Flavor) -> Label {
     let mut active: Vec<String> = Vec::new();
     if flavor == Flavor::Ladder {
+        // Mirrors the fixed ladder predicate (`any: [score_hi >= 1,
+        // score_lo >= N]`, review finding B-I1): once score_hi rolls over,
+        // every rung stays held regardless of score_lo's wrapped value.
         for k in 1..=8u32 {
-            if f.score % 10000 >= k * 1000 {
+            if f.score / 10000 >= 1 || f.score % 10000 >= k * 1000 {
                 active.push(format!("score_{k}k"));
             }
         }
@@ -288,16 +298,26 @@ fn main_frames() -> Vec<Frame> {
     f.room = 103;
     f.score = 5100;
     v.push(f); // w1s3-entry
+               // 10,000-point rollover regression pair (review finding B-I1): crosses
+               // the score_lo/score_hi digit boundary WITHOUT a simultaneous
+               // milestone latch, so stage_monotone / progress_monotone_over_alive
+               // actually exercise the boundary — the one crossing further below
+               // (boss-defeated -> w1-clear) coincides with the world1_clear latch
+               // and would not have caught a wrap regression on its own.
+    f.score = 9900;
+    v.push(f); // score-rollover-pre
+    f.score = 10100;
+    v.push(f); // score-rollover-post
     f.room = 104;
-    f.score = 6000;
+    f.score = 10150;
     v.push(f); // w1s4-entry
-    f.score = 7000;
+    f.score = 10200;
     v.push(f); // w1s4-boss-begin
     f.boss = 1;
-    f.score = 9500;
+    f.score = 10300;
     v.push(f); // w1s4-boss-defeated
     f.clear = 1;
-    f.score = 10500;
+    f.score = 10400;
     v.push(f); // w1-clear (goal)
     f.mode = 2;
     f.area = 2;
@@ -525,7 +545,8 @@ fn args(b: &Bundle, kind: Kind, engine: Engine, addr: &str, raw: bool) -> Args {
         ladder_prefix: "score_".into(),
         engine,
         addr: addr.into(),
-        experiment_id: "trajeval-test".into(),
+        experiment_id: Some("trajeval-test".into()),
+        coverage_stage: "first_boss".into(),
         evidence_out: Some(b.dir.path().join(format!(
             "evidence-{}-{}.json",
             match engine {
@@ -664,7 +685,7 @@ async fn weight_program_main_passes() {
     // progress at the end exceeds the start (the "score going up" signal)
     let last = o.evals.last().unwrap();
     assert!(last.progress_score > o.evals[0].progress_score);
-    assert_eq!(last.shaping_score, 2500.0); // score_lo of 12500
+    assert_eq!(last.shaping_score, 12500.0); // score_total (whole score) at session-end
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -783,6 +804,7 @@ async fn bad_bcd_frame_fails_no_item_errors() {
     let b = write_bundle(&frames, Flavor::Ladder, "main", false);
     let server_dir = tempfile::tempdir().unwrap();
     let addr = spawn_scorer(server_dir.path()).await;
+    let mut outcomes = Vec::new();
     for engine in [Engine::Inproc, Engine::Grpc] {
         let o = run(&args(&b, Kind::Main, engine, &addr, true))
             .await
@@ -809,7 +831,12 @@ async fn bad_bcd_frame_fails_no_item_errors() {
         ] {
             assert!(o.verdict.property(name).unwrap().pass, "{engine:?} {name}");
         }
+        outcomes.push(o);
     }
+    // Now that `item_error_kind` is collapsed to the bare enum name on both
+    // engines (review finding I1/S2), the "engines cannot drift" claim
+    // holds even on a run with an item error.
+    assert_eq!(outcomes[1].evals, outcomes[0].evals);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -835,7 +862,9 @@ async fn layout_hash_mismatch_fails_before_scoring() {
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_capture_row_fails_join_complete() {
     let b = write_bundle(&main_frames(), Flavor::Ladder, "main", false);
-    // drop the 5th index row: its labeled frame has no bytes
+    // Drop the 5th index row AND blank its trace row's decoded fields, so
+    // neither the capture index nor the trace-row repack fallback (which
+    // trajeval tries first) can recover this frame's bytes.
     let text = std::fs::read_to_string(&b.captures).unwrap();
     let kept: Vec<&str> = text
         .lines()
@@ -844,13 +873,50 @@ async fn missing_capture_row_fails_join_complete() {
         .map(|(_, l)| l)
         .collect();
     std::fs::write(&b.captures, kept.join("\n") + "\n").unwrap();
+
+    let trace_text = std::fs::read_to_string(&b.trace).unwrap();
+    let patched: Vec<String> = trace_text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            if i == 4 {
+                let mut row: serde_json::Value = serde_json::from_str(l).unwrap();
+                row["decoded_order"] = serde_json::json!([]);
+                row["decoded_values"] = serde_json::json!([]);
+                row.to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    std::fs::write(&b.trace, patched.join("\n") + "\n").unwrap();
+
     let o = run(&args(&b, Kind::Main, Engine::Inproc, "", true))
         .await
         .unwrap();
     assert!(!o.verdict.pass);
-    let p = o.verdict.property("join_complete").unwrap();
+
+    // The label<->eval join stays 1:1 (a `MISSING_CAPTURE` item error is
+    // spliced in at the right position instead of shifting every later
+    // index), so join_complete itself still passes.
+    assert!(o.verdict.property("join_complete").unwrap().pass);
+
+    let bad_frame_index = 12 + 45 * 4;
+    let p = o.verdict.property("no_item_errors").unwrap();
     assert!(!p.pass);
-    assert!(p.first.as_ref().unwrap().1.contains("labeled frames but"));
+    assert_eq!(p.first.as_ref().unwrap().0, bad_frame_index);
+    assert!(p.first.as_ref().unwrap().1.contains("MISSING_CAPTURE"));
+
+    // The one missing frame does not misattribute violations to its
+    // neighbours: every label-match property still holds.
+    for name in [
+        "active_stages_match",
+        "highest_milestone_match",
+        "first_boss_coverage_match",
+        "strict_increase_at_transition",
+    ] {
+        assert!(o.verdict.property(name).unwrap().pass, "{name}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -885,6 +951,7 @@ fn cli_lists_every_flag_with_its_env_fallback() {
         ("--engine", "SCORER_TRAJ_ENGINE"),
         ("--addr", "SCORER_TRAJ_ADDR"),
         ("--experiment-id", "SCORER_TRAJ_EXPERIMENT_ID"),
+        ("--coverage-stage", "SCORER_TRAJ_COVERAGE_STAGE"),
         ("--evidence-out", "SCORER_TRAJ_EVIDENCE_OUT"),
         ("--report-out", "SCORER_TRAJ_REPORT_OUT"),
         ("--verbose", "SCORER_TRAJ_VERBOSE"),
@@ -912,4 +979,6 @@ fn cli_lists_every_flag_with_its_env_fallback() {
     assert_eq!(a.engine, Engine::Grpc);
     assert_eq!(a.ladder_prefix, "score_");
     assert_eq!(a.addr, "http://127.0.0.1:7440");
+    assert_eq!(a.experiment_id, None);
+    assert_eq!(a.coverage_stage, "first_boss");
 }

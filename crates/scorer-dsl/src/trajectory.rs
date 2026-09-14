@@ -87,6 +87,18 @@ impl FrameEval {
         goal_hit: bool,
         ladder_prefix: Option<&str>,
     ) -> FrameEval {
+        // Collected once so a cheap collision guard can look at every name
+        // before the classification loop consumes the iterator.
+        let components: Vec<(&str, f64, bool)> = components.into_iter().collect();
+        debug_assert!(
+            {
+                let mut seen = std::collections::BTreeSet::new();
+                components.iter().all(|(n, _, _)| seen.insert(*n))
+            },
+            "component name collision: a shaping or penalty term shares a name with a \
+             stage (or another component), which from_components would silently \
+             misclassify as a permanently-held stage"
+        );
         let mut stage_score = 0.0;
         let mut shaping_score = 0.0;
         let mut held: Vec<String> = Vec::new();
@@ -100,6 +112,16 @@ impl FrameEval {
                 shaping_score += value;
             }
         }
+        // `held` is pushed in component-iteration order, which is only
+        // "artifact order" because `evaluate` and `ScoreBatch` both happen
+        // to preserve it (program.rs, service.rs). Sort defensively so
+        // `highest_milestone` does not depend on that being true forever.
+        held.sort_by_key(|n| {
+            stage_names
+                .iter()
+                .position(|s| s == n)
+                .unwrap_or(usize::MAX)
+        });
         let highest_milestone = held.iter().rfind(|n| !is_rung(n, ladder_prefix)).cloned();
         FrameEval {
             capture_id: capture_id.into(),
@@ -164,6 +186,13 @@ pub struct CheckSpec {
     /// Whether the program has any shaping component; when false the
     /// shaping-distinct-values sub-check records `no_shaping` and passes.
     pub has_shaping: bool,
+    /// The compiled program's stage names, artifact order. Only used to
+    /// detect a misconfigured `coverage_stage` (below); not consulted by
+    /// any other property.
+    pub stage_names: Vec<String>,
+    /// Stage whose held-ness `first_boss_coverage_match` labels against
+    /// `FrameLabel::first_boss_coverage` (default "first_boss").
+    pub coverage_stage: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -213,6 +242,12 @@ pub fn validate_label(label: &FrameLabel) -> Result<(), String> {
         return Err(format!(
             "capture {:?} (frame {}): field expected_highest_stage is {:?}; the only no-stage sentinel is \"root\"",
             label.capture_id, label.frame_index, label.expected_highest_stage
+        ));
+    }
+    if s != ROOT && !label.active_stages.iter().any(|a| a == s) {
+        return Err(format!(
+            "capture {:?} (frame {}): expected_highest_stage {:?} is not in active_stages {:?}",
+            label.capture_id, label.frame_index, label.expected_highest_stage, label.active_stages
         ));
     }
     Ok(())
@@ -285,7 +320,11 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
     // -- join_complete -------------------------------------------------------
     let mut join = Acc::new("join_complete");
     if labels.len() != evals.len() {
-        join.violate(0, || {
+        // A real frame index (the first labeled one) rather than a literal
+        // `0`, which is a valid frame index in most traces and would read
+        // as "the trouble is at frame 0" for a whole-file condition.
+        let at = labels.first().map(|l| l.frame_index).unwrap_or(0);
+        join.violate(at, || {
             format!(
                 "{} labeled frames but {} evaluations",
                 labels.len(),
@@ -320,15 +359,24 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
             });
         }
     }
-    join.detail = Some(format!("frames: {n}"));
+    join.detail = Some(format!(
+        "frames: {n}, labels: {}, evals: {}",
+        labels.len(),
+        evals.len()
+    ));
+    if n == 0 {
+        join.violate(0, || "no (label, evaluation) pairs to check".to_string());
+    }
 
     // -- no_item_errors --------------------------------------------------------
     let mut errs = Acc::new("no_item_errors");
     for e in &evals[..n] {
         if let Some(kind) = &e.item_error {
-            errs.violate(e.frame_index, || {
-                format!("capture {:?}: {kind}", e.capture_id)
-            });
+            // Report the frame index only: `capture_id` is input-derived
+            // data and `kind` must already be a bare kind (never a decoded
+            // value or feature name) since this reason lands in the
+            // committed evidence file's `first_reason`.
+            errs.violate(e.frame_index, || kind.clone());
         }
     }
 
@@ -368,10 +416,15 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
 
     // -- progress_monotone_over_alive ----------------------------------------
     let mut prog_mono = Acc::new("progress_monotone_over_alive");
+    // Counted in this loop (not borrowed from `stage_monotone`'s
+    // `checked_pairs`): correct today only because both loops share the
+    // same `checked_pair` filter, which need not remain true forever.
+    let mut prog_pairs = 0usize;
     for i in 0..n.saturating_sub(1) {
         if !checked_pair(i) {
             continue;
         }
+        prog_pairs += 1;
         let (e0, e1) = (&evals[i], &evals[i + 1]);
         if e1.progress_score < e0.progress_score {
             prog_mono.violate(e1.frame_index, || {
@@ -386,7 +439,7 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
         .iter()
         .filter(|e| e.item_error.is_none())
         .collect();
-    let mut prog_detail: Vec<String> = Vec::new();
+    let mut prog_detail: Vec<String> = vec![format!("checked_pairs: {prog_pairs}")];
     if spec.kind == TrajectoryKind::Main {
         if let (Some(first), Some(last)) = (scored.first(), scored.last()) {
             if scored.len() >= 2 && last.progress_score <= first.progress_score {
@@ -403,11 +456,14 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
             ));
         }
         if spec.has_shaping {
-            let distinct: BTreeSet<u64> =
-                scored.iter().map(|e| e.shaping_score.to_bits()).collect();
+            // Normalise -0.0 to 0.0 first: `to_bits()` would otherwise
+            // count them as two distinct values, letting a numerically
+            // constant shaping term look exercised.
+            let key = |v: f64| (if v == 0.0 { 0.0f64 } else { v }).to_bits();
+            let distinct: BTreeSet<u64> = scored.iter().map(|e| key(e.shaping_score)).collect();
             prog_detail.push(format!("shaping_distinct_values: {}", distinct.len()));
             if scored.len() >= 2 && distinct.len() < 2 {
-                let f = scored.last().map(|e| e.frame_index).unwrap_or(0);
+                let f = scored[scored.len() - 1].frame_index;
                 prog_mono.violate(f, || {
                     "shaping_score never changes across the trajectory (score term not exercised)"
                         .to_string()
@@ -416,39 +472,41 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
         } else {
             prog_detail.push("no_shaping".to_string());
         }
-    } else {
-        prog_detail.push(format!("checked_pairs: {checked_pairs}"));
     }
     prog_mono.detail = Some(prog_detail.join(", "));
 
     // -- strict_increase_at_transition ---------------------------------------
-    // Any change of the label's highest stage to a non-root name must come
-    // with a strictly higher stage score, on both kinds. Assumption: latches
-    // only clear all at once (game over ⇒ `root`, which is exempt); a
-    // partial clear landing on a lower non-root name would be reported here
-    // as a violation, which is the conservative outcome.
+    // Any stage that newly becomes active (a set difference on
+    // `active_stages`, rungs excluded) must come with a strictly higher
+    // stage score, on both kinds. Driven off the SET of newly-active
+    // stages rather than a change in `expected_highest_stage`: keying off
+    // the highest label alone misses a stage that unlocks while a
+    // later-ordered stage already holds (its unlock never changes the
+    // "highest" field, so it would otherwise go unchecked).
     let mut strict = Acc::new("strict_increase_at_transition");
     let mut transitions = 0usize;
     for i in 0..n.saturating_sub(1) {
         let (l0, l1) = (&labels[i], &labels[i + 1]);
         let (e0, e1) = (&evals[i], &evals[i + 1]);
-        if l1.expected_highest_stage == l0.expected_highest_stage
-            || l1.expected_highest_stage == ROOT
-        {
+        if e0.item_error.is_some() || e1.item_error.is_some() {
             continue;
         }
-        if e0.item_error.is_some() || e1.item_error.is_some() {
+        let a0: BTreeSet<&str> = l0.active_stages.iter().map(String::as_str).collect();
+        let a1: BTreeSet<&str> = l1.active_stages.iter().map(String::as_str).collect();
+        let newly: Vec<&str> = a1
+            .difference(&a0)
+            .copied()
+            .filter(|s| !is_rung(s, prefix))
+            .collect();
+        if newly.is_empty() {
             continue;
         }
         transitions += 1;
         if e1.stage_score <= e0.stage_score {
             strict.violate(e1.frame_index, || {
                 format!(
-                    "label transition {:?} -> {:?} but stage_score {} -> {}",
-                    l0.expected_highest_stage,
-                    l1.expected_highest_stage,
-                    e0.stage_score,
-                    e1.stage_score
+                    "stages {newly:?} newly active but stage_score {} -> {}",
+                    e0.stage_score, e1.stage_score
                 )
             });
         }
@@ -457,27 +515,36 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
 
     // -- active_stages_match --------------------------------------------------
     let mut active = Acc::new("active_stages_match");
+    let mut frames_with_stage = 0usize;
     for i in 0..n {
         let (l, e) = (&labels[i], &evals[i]);
         if e.item_error.is_some() {
             continue;
         }
-        let ls: BTreeSet<&str> = l
+        // Ordered comparison (not a set): the module header pins the
+        // emitter's convention ("in artifact order"), so a label that
+        // violates it fails HERE with a localised message instead of
+        // failing `highest_milestone_match` with an opaque one.
+        let ls: Vec<&str> = l
             .active_stages
             .iter()
             .map(String::as_str)
             .filter(|s| !is_rung(s, prefix))
             .collect();
-        let es: BTreeSet<&str> = e
+        let es: Vec<&str> = e
             .held_stages
             .iter()
             .map(String::as_str)
             .filter(|s| !is_rung(s, prefix))
             .collect();
+        if !es.is_empty() {
+            frames_with_stage += 1;
+        }
         if ls != es {
             active.violate(l.frame_index, || format!("label {:?} vs held {:?}", ls, es));
         }
     }
+    active.detail = Some(format!("frames_with_any_stage: {frames_with_stage}"));
 
     // -- highest_milestone_match ---------------------------------------------
     let mut highest = Acc::new("highest_milestone_match");
@@ -496,20 +563,34 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
     // -- first_boss_coverage_match -------------------------------------------
     let mut fbc = Acc::new("first_boss_coverage_match");
     let mut covered = 0usize;
+    if !spec.stage_names.iter().any(|s| s == &spec.coverage_stage) {
+        // A misconfigured coverage_stage is an input error, not a scorer
+        // disagreement: report it once, at frame 0, rather than letting
+        // every frame silently compare against `false`.
+        fbc.violate(0, || {
+            format!(
+                "coverage_stage {:?} is not one of stage_names {:?}",
+                spec.coverage_stage, spec.stage_names
+            )
+        });
+    }
     for i in 0..n {
         let (l, e) = (&labels[i], &evals[i]);
         if e.item_error.is_some() {
             continue;
         }
-        let held = e.held_stages.iter().any(|s| s == "first_boss");
+        let held = e
+            .held_stages
+            .iter()
+            .any(|s| s == spec.coverage_stage.as_str());
         if held {
             covered += 1;
         }
         if l.first_boss_coverage != held {
             fbc.violate(l.frame_index, || {
                 format!(
-                    "label first_boss_coverage {} vs first_boss held {}",
-                    l.first_boss_coverage, held
+                    "label first_boss_coverage {} vs {} held {}",
+                    l.first_boss_coverage, spec.coverage_stage, held
                 )
             });
         }
@@ -517,6 +598,12 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
     fbc.detail = Some(format!("frames_with_first_boss: {covered}"));
 
     // -- prune_iff_label -------------------------------------------------------
+    // Counting convention (kept consistent with `goal_iff_label` below):
+    // label-derived counts (`prune_labels`, `goal_labels`) are counted
+    // unconditionally; eval-derived counts (`covered` above,
+    // `frames_with_any_stage`) are counted only on scored frames (after
+    // the `item_error` guard) — so the two kinds of count are never
+    // silently comparable across a run with item errors.
     let mut prune = Acc::new("prune_iff_label");
     let mut prune_labels = 0usize;
     for i in 0..n {
@@ -573,6 +660,12 @@ pub fn check(labels: &[FrameLabel], evals: &[FrameEval], spec: &CheckSpec) -> Ve
         prune.finish(),
         goal.finish(),
     ];
+    // `zip` alone stops at the shorter side, so a `properties` vec shorter
+    // than `PROPERTY_NAMES` would still pass a zipped check; assert the
+    // lengths match too, unconditionally (this hard check, unlike the
+    // debug_assert below, also runs in the release binary that produces
+    // committed evidence).
+    assert_eq!(properties.len(), PROPERTY_NAMES.len());
     debug_assert!(properties
         .iter()
         .zip(PROPERTY_NAMES.iter())

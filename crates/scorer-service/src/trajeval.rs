@@ -102,9 +102,17 @@ pub struct Args {
         default_value = "http://127.0.0.1:7440"
     )]
     pub addr: String,
-    /// grpc engine only: experiment id used for the bring-up.
-    #[arg(long, env = "SCORER_TRAJ_EXPERIMENT_ID", default_value = "trajeval")]
-    pub experiment_id: String,
+    /// grpc engine only: experiment id used for the bring-up. Defaults to a
+    /// per-process-unique value (`trajeval-<nonce>`) so two concurrent runs
+    /// against one `state-scorerd` (e.g. main/death/timer in parallel)
+    /// cannot clobber each other's registry entry; set explicitly to reuse
+    /// a fixed id.
+    #[arg(long, env = "SCORER_TRAJ_EXPERIMENT_ID")]
+    pub experiment_id: Option<String>,
+    /// Stage whose held-ness `first_boss_coverage_match` labels against the
+    /// trace's `first_boss_coverage` field.
+    #[arg(long, env = "SCORER_TRAJ_COVERAGE_STAGE", default_value = "first_boss")]
+    pub coverage_stage: String,
     /// Redacted evidence JSON (hashes, build, counts, pass/fail).
     #[arg(long, env = "SCORER_TRAJ_EVIDENCE_OUT")]
     pub evidence_out: Option<PathBuf>,
@@ -212,17 +220,50 @@ pub struct Evidence {
     pub bytes_source: String,
     pub feature_map_hash: String,
     pub program_hash: String,
-    /// `blake3` field declared inside layout.json (= every row's layout_hash).
-    pub layout_hash: String,
+    /// The `blake3` field DECLARED inside layout.json. Cross-checked
+    /// against every `--captures` row's `layout_hash`; never recomputed by
+    /// this tool over `layout.ranges` (`#[serde(alias)]` keeps pre-rename
+    /// evidence files, which named this `layout_hash`, readable).
+    #[serde(alias = "layout_hash")]
+    pub layout_hash_declared: String,
     /// blake3 of the layout.json file bytes.
     pub layout_file_hash: String,
     pub captures_hash: Option<String>,
     pub trace_hash: String,
     pub feature_bytes_len: u32,
+    /// Historical name for `evaluated_frame_count` (kept, not renamed, so
+    /// pre-rename evidence files stay readable).
     pub capture_count: usize,
+    /// Frames actually scored by the engine (== `capture_count`; added
+    /// under its intended name once `capture_count` was found to be an
+    /// ambiguous label — see `labeled_frame_count`). Defaults to 0 when
+    /// absent so a pre-rename evidence file still deserializes.
+    #[serde(default)]
+    pub evaluated_frame_count: usize,
+    /// Labeled frames in `--trace`, independent of how many were scored
+    /// (`evaluated_frame_count` can be lower when a capture row is missing
+    /// and neither artifact bytes nor a trace-row repack are available).
+    /// Defaults to 0 when absent (pre-rename evidence files).
+    #[serde(default)]
+    pub labeled_frame_count: usize,
     pub stage_names: Vec<String>,
+    /// Shaping component names, artifact order; empty ⇒ no shaping term.
+    /// Defaults to empty when absent (pre-rename evidence files).
+    #[serde(default)]
+    pub shaping_names: Vec<String>,
+    /// How many `stage_names` start with `ladder_prefix` (0 ⇒ inert).
+    /// Defaults to 0 when absent (pre-rename evidence files).
+    #[serde(default)]
+    pub ladder_rung_count: usize,
     pub map_warning_count: usize,
-    pub program_warnings: Vec<String>,
+    /// Replaces the pre-rename `program_warnings: Vec<String>` field (a
+    /// privacy leak: compile warnings can embed private feature names —
+    /// see `crates/scorer-dsl/src/program.rs`'s volatile-feature warning).
+    /// Defaults to 0 when absent so a pre-rename evidence file (which
+    /// carries `program_warnings` instead) still deserializes; the old key
+    /// is otherwise ignored, not translated into a count.
+    #[serde(default)]
+    pub program_warning_count: usize,
     pub properties: Vec<EvidenceProperty>,
     pub pass: bool,
 }
@@ -259,7 +300,10 @@ fn b3(bytes: &[u8]) -> String {
 }
 
 fn norm_hash(s: &str) -> &str {
-    s.strip_prefix("blake3:").unwrap_or(s)
+    match s.split_once(':') {
+        Some((prefix, rest)) if prefix.eq_ignore_ascii_case("blake3") => rest,
+        _ => s,
+    }
 }
 
 fn hash_eq(a: &str, b: &str) -> bool {
@@ -346,8 +390,12 @@ pub fn repack(map: &CompiledFeatureMap, order: &[String], values: &[i64]) -> Res
         }
     }
     let mut buf = vec![0u8; map.total_len];
-    for f in &map.fields {
-        let v = values[f.id as usize];
+    // Indexed by POSITION (`i`), matching the `order[i] == f.name` check
+    // above, rather than by `f.id` — the two agree only because `compile`
+    // happens to assign `id: i as FieldId`; removing the dependence costs
+    // nothing.
+    for (i, f) in map.fields.iter().enumerate() {
+        let v = values[i];
         let dst = &mut buf[f.buf_offset..f.buf_offset + f.width as usize];
         let name = f.name.as_str();
         let ty = f.ty.name();
@@ -419,9 +467,9 @@ pub fn repack(map: &CompiledFeatureMap, order: &[String], values: &[i64]) -> Res
             "repack_roundtrip: re-packed bytes do not decode ({e})"
         ))
     })?;
-    for f in &map.fields {
-        let want = values[f.id as usize];
-        let ok = match decoded.values[f.id as usize] {
+    for (i, f) in map.fields.iter().enumerate() {
+        let want = values[i];
+        let ok = match decoded.values[i] {
             FeatureValue::UInt(u) => u as i64 == want,
             FeatureValue::Int(i) => i == want,
             FeatureValue::Flags(u) => u as i64 == want,
@@ -440,7 +488,10 @@ pub fn repack(map: &CompiledFeatureMap, order: &[String], values: &[i64]) -> Res
 fn item_error_kind(e: &DecodeError) -> String {
     match e {
         DecodeError::LenMismatch { .. } => "FEATURE_LEN_MISMATCH".to_string(),
-        DecodeError::BadBcd { feature, .. } => format!("DECODE_FAILED: feature {feature:?}"),
+        // A kind, never a decoded value or a private feature name: this
+        // string reaches `Evidence.properties[].first_reason`, which is
+        // committed under `docs/evidence/exit-gate/`.
+        DecodeError::BadBcd { .. } => "DECODE_FAILED".to_string(),
     }
 }
 
@@ -482,12 +533,15 @@ struct GrpcBringUp {
 #[allow(clippy::too_many_arguments)]
 async fn run_grpc(
     args: &Args,
+    experiment_id: &str,
+    nonce: u128,
     map_bytes: &[u8],
     program_bytes: &[u8],
     ranges: &[ExtractRange],
     expected_len: u32,
     map_hash: &str,
     program_hash: &str,
+    map_field_count: usize,
     frames: &[Frame],
     prefix: Option<&str>,
 ) -> Result<(GrpcBringUp, Vec<FrameEval>)> {
@@ -509,7 +563,7 @@ async fn run_grpc(
     };
     let lm = client
         .load_feature_map(Request::new(pb::LoadFeatureMapRequest {
-            experiment_id: args.experiment_id.clone(),
+            experiment_id: experiment_id.to_string(),
             source: Some(pb::load_feature_map_request::Source::InlineYaml(
                 map_bytes.to_vec(),
             )),
@@ -526,6 +580,12 @@ async fn run_grpc(
             lm.feature_bytes_len, expected_len
         )));
     }
+    if lm.field_count as usize != map_field_count {
+        return Err(eng(format!(
+            "LoadFeatureMap.field_count {} != local compiled map's {} fields (server/compiler skew?)",
+            lm.field_count, map_field_count
+        )));
+    }
     let served_map_hash = format!("blake3:{}", hex(&lm.feature_map_hash));
     if !hash_eq(&served_map_hash, map_hash) {
         return Err(eng(
@@ -535,7 +595,7 @@ async fn run_grpc(
     }
     let lp = client
         .load_scoring_program(Request::new(pb::LoadScoringProgramRequest {
-            experiment_id: args.experiment_id.clone(),
+            experiment_id: experiment_id.to_string(),
             source: Some(pb::load_scoring_program_request::Source::InlineYaml(
                 program_bytes.to_vec(),
             )),
@@ -552,17 +612,10 @@ async fn run_grpc(
     }
     let stage_names = lp.stage_names.clone();
 
-    // Unique client_batch_id per chunk AND per run: the dedup window would
-    // otherwise replay a previous run's recorded response.
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-        ^ ((std::process::id() as u128) << 96);
     let mut evals = Vec::with_capacity(frames.len());
     for (ci, chunk) in frames.chunks(MAX_CHUNK).enumerate() {
         let req = pb::ScoreBatchRequest {
-            experiment_id: args.experiment_id.clone(),
+            experiment_id: experiment_id.to_string(),
             states: chunk
                 .iter()
                 .map(|f| pb::StateInput {
@@ -573,18 +626,29 @@ async fn run_grpc(
                 })
                 .collect(),
             archive_update: pb::ArchiveUpdateMode::ScoreOnly as i32,
+            // Unique client_batch_id per chunk AND per run: the dedup
+            // window would otherwise replay a previous run's response.
             client_batch_id: format!("trajeval-{nonce:x}-{ci}"),
-            return_decoded: true,
+            // Never read below (only `component_breakdown`,
+            // `progress_score`, `prune` and `goal_hit` are consumed):
+            // asking for it makes the server serialize every decoded
+            // private feature value for every frame, for nothing.
+            return_decoded: false,
         };
         let resp = client
             .score_batch(Request::new(req))
             .await
             .map_err(|s| {
-                eng(format!(
-                    "ScoreBatch chunk {ci}: {} {}",
-                    s.code(),
-                    s.message()
-                ))
+                let msg = s.message();
+                if s.code() == tonic::Code::InvalidArgument && msg.contains("exceeds max") {
+                    eng(format!(
+                        "ScoreBatch chunk {ci}: server rejected a batch of {} (trajeval's MAX_CHUNK is {MAX_CHUNK}); \
+                         the server's --max-batch must be >= {MAX_CHUNK}: {msg}",
+                        chunk.len()
+                    ))
+                } else {
+                    eng(format!("ScoreBatch chunk {ci}: {} {msg}", s.code()))
+                }
             })?
             .into_inner();
         if resp.results.len() != chunk.len() {
@@ -607,18 +671,36 @@ async fn run_grpc(
                         .unwrap_or_else(|_| format!("ITEM_ERROR_{}", err.kind));
                     FrameEval::errored(&f.capture_id, f.frame_index, kind)
                 }
-                None => FrameEval::from_components(
-                    &f.capture_id,
-                    f.frame_index,
-                    &stage_names,
-                    r.component_breakdown
+                None => {
+                    // A truncated or empty component_breakdown would make
+                    // every derived field read "no stage held", which is
+                    // indistinguishable from a legitimately stage-free
+                    // frame — so `active_stages_match` /
+                    // `highest_milestone_match` / `stage_monotone` would
+                    // pass vacuously. Reject it explicitly instead.
+                    let got: std::collections::BTreeSet<&str> = r
+                        .component_breakdown
                         .iter()
-                        .map(|c| (c.name.as_str(), c.value, c.unlocked)),
-                    r.progress_score,
-                    r.prune,
-                    r.goal_hit,
-                    prefix,
-                ),
+                        .map(|c| c.name.as_str())
+                        .collect();
+                    if let Some(missing) = stage_names.iter().find(|s| !got.contains(s.as_str())) {
+                        return Err(eng(format!(
+                            "ScoreBatch chunk {ci}: component_breakdown omits stage {missing:?}"
+                        )));
+                    }
+                    FrameEval::from_components(
+                        &f.capture_id,
+                        f.frame_index,
+                        &stage_names,
+                        r.component_breakdown
+                            .iter()
+                            .map(|c| (c.name.as_str(), c.value, c.unlocked)),
+                        r.progress_score,
+                        r.prune,
+                        r.goal_hit,
+                        prefix,
+                    )
+                }
             };
             evals.push(fe);
         }
@@ -653,6 +735,19 @@ pub async fn run(args: &Args) -> Result<Outcome> {
     } else {
         Some(args.ladder_prefix.as_str())
     };
+    // Computed once and reused both for `--experiment-id`'s default and for
+    // every `client_batch_id` (grpc engine only): a per-process-unique
+    // value so two concurrent runs against one `state-scorerd` cannot
+    // clobber each other's registry entry or dedup window.
+    let nonce: u128 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+        ^ ((std::process::id() as u128) << 96);
+    let experiment_id = args
+        .experiment_id
+        .clone()
+        .unwrap_or_else(|| format!("trajeval-{nonce:x}"));
 
     // -- inputs + hashes -----------------------------------------------------
     let map_bytes = read_flag("--map", &args.map)?;
@@ -726,11 +821,33 @@ pub async fn run(args: &Args) -> Result<Outcome> {
         ))
     })?;
     let has_shaping = !program.shaping.is_empty();
+    let shaping_names: Vec<String> = program.shaping.iter().map(|s| s.0.clone()).collect();
+
+    // `compile_program` only rejects duplicate STAGE names
+    // (`ProgramError::DuplicateStageName`); it does not check that a
+    // shaping or penalty component's name differs from a stage's (or from
+    // another shaping/penalty component's). A collision is silently
+    // misclassified by `FrameEval::from_components`, which splits purely
+    // by name — so reject it here, where the failure names the real cause.
+    {
+        let names = program.component_names();
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some(dup) = names.iter().find(|n| !seen.insert((*n).clone())) {
+            return Err(inp(format!(
+                "--program has more than one component named {dup:?}; stage/shaping/penalty \
+                 names must be distinct for the trajectory reduction"
+            )));
+        }
+    }
 
     // -- labels ------------------------------------------------------------------
     let trace_rows: Vec<TraceRow> = parse_jsonl("--trace", &trace_bytes)?;
     let mut labels: Vec<FrameLabel> = Vec::with_capacity(trace_rows.len());
-    for r in &trace_rows {
+    let mut seen_trace_ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for (i, r) in trace_rows.iter().enumerate() {
+        if !seen_trace_ids.insert(r.capture_id.as_str()) {
+            return Err(inp(format!("--trace line {}: duplicate capture_id", i + 1)));
+        }
         let l = FrameLabel {
             capture_id: r.capture_id.clone(),
             frame_index: r.frame_index,
@@ -783,13 +900,40 @@ pub async fn run(args: &Args) -> Result<Outcome> {
     } else {
         "repacked"
     };
+    // Canonicalised once: `safe_relative` rejects `..` and absolute paths,
+    // but not a symlink inside the tree pointing out of it. Re-checking the
+    // prefix after resolving the join makes the "stays inside
+    // --artifacts-root" containment claim true against symlinks too.
+    let canon_artifacts_root: Option<PathBuf> = match &args.artifacts_root {
+        Some(root) => Some(
+            root.canonicalize()
+                .map_err(|e| inp(format!("cannot resolve --artifacts-root: {e}")))?,
+        ),
+        None => None,
+    };
     let mut frames: Vec<Frame> = Vec::with_capacity(labels.len());
-    let mut missing = 0usize;
-    for (r, l) in trace_rows.iter().zip(labels.iter()) {
+    // Positions (into `labels`) whose bytes could not be recovered at all:
+    // spliced into `evals` as a `MISSING_CAPTURE` item error after scoring,
+    // so the label/eval join stays 1:1 and only `no_item_errors` reports
+    // the defect (instead of shifting every later index).
+    let mut missing_at: Vec<usize> = Vec::new();
+    for (idx, (r, l)) in trace_rows.iter().zip(labels.iter()).enumerate() {
         let cap = captures.get(&l.capture_id);
         if captures_bytes.is_some() && cap.is_none() {
-            // labeled frame without a capture row: join_complete reports it
-            missing += 1;
+            // Try the trace row's own decoded values before declaring the
+            // frame missing — the same inverse the `(_, None)` arm below
+            // uses, and the trace row carries exactly those fields.
+            if !r.decoded_order.is_empty() {
+                if let Ok(bytes) = repack(&map, &r.decoded_order, &r.decoded_values) {
+                    frames.push(Frame {
+                        capture_id: l.capture_id.clone(),
+                        frame_index: l.frame_index,
+                        bytes,
+                    });
+                    continue;
+                }
+            }
+            missing_at.push(idx);
             continue;
         }
         let bytes = match (&args.artifacts_root, cap) {
@@ -801,7 +945,20 @@ pub async fn run(args: &Args) -> Result<Outcome> {
                     ))
                 })?;
                 let rel = safe_relative(&fb.path)?;
-                let data = std::fs::read(root.join(rel)).map_err(|e| {
+                let joined = root.join(&rel);
+                let canon = joined.canonicalize().map_err(|e| {
+                    inp(format!(
+                        "cannot read feature_bytes artifact for capture {:?} under --artifacts-root: {e}",
+                        cap.capture_id
+                    ))
+                })?;
+                if !canon.starts_with(canon_artifacts_root.as_ref().unwrap()) {
+                    return Err(inp(format!(
+                        "feature_bytes.ref for capture {:?} resolves outside --artifacts-root",
+                        cap.capture_id
+                    )));
+                }
+                let data = std::fs::read(&canon).map_err(|e| {
                     inp(format!(
                         "cannot read feature_bytes artifact for capture {:?} under --artifacts-root: {e}",
                         cap.capture_id
@@ -837,12 +994,12 @@ pub async fn run(args: &Args) -> Result<Outcome> {
             "trajeval: {} labeled frames, {} with bytes ({bytes_source}), {} missing captures",
             labels.len(),
             frames.len(),
-            missing
+            missing_at.len()
         );
     }
 
     // -- evaluate --------------------------------------------------------------------
-    let (stage_names, map_warning_count, served_warnings, evals) = match args.engine {
+    let (stage_names, map_warning_count, served_warnings, engine_evals) = match args.engine {
         Engine::Inproc => (
             program.stage_names(),
             map_warnings.len(),
@@ -852,12 +1009,15 @@ pub async fn run(args: &Args) -> Result<Outcome> {
         Engine::Grpc => {
             let (bring_up, evals) = run_grpc(
                 args,
+                &experiment_id,
+                nonce,
                 &map_bytes,
                 &program_bytes,
                 &ranges,
                 expected_len,
                 &map_hash,
                 &program_hash,
+                map.fields.len(),
                 &frames,
                 prefix,
             )
@@ -876,12 +1036,46 @@ pub async fn run(args: &Args) -> Result<Outcome> {
             )
         }
     };
+    let evaluated_frame_count = engine_evals.len();
+
+    // Splice a `MISSING_CAPTURE` item error at every position the bytes
+    // step could not recover (neither an artifact nor a trace-row repack),
+    // keeping the label<->eval join 1:1 instead of shifting every later
+    // index by the number of frames dropped before it.
+    let evals: Vec<FrameEval> = if missing_at.is_empty() {
+        engine_evals
+    } else {
+        let mut it = engine_evals.into_iter();
+        let mut spliced = Vec::with_capacity(labels.len());
+        for (idx, l) in labels.iter().enumerate() {
+            if missing_at.contains(&idx) {
+                spliced.push(FrameEval::errored(
+                    l.capture_id.clone(),
+                    l.frame_index,
+                    "MISSING_CAPTURE".to_string(),
+                ));
+            } else {
+                spliced.push(
+                    it.next()
+                        .expect("frames scored must equal labels.len() - missing_at.len()"),
+                );
+            }
+        }
+        spliced
+    };
+
+    let ladder_rung_count = stage_names
+        .iter()
+        .filter(|n| prefix.is_some_and(|p| !p.is_empty() && n.starts_with(p)))
+        .count();
 
     // -- check ---------------------------------------------------------------------------
     let spec = CheckSpec {
         kind: args.kind.into(),
         ladder_prefix: prefix.map(str::to_string),
         has_shaping,
+        stage_names: stage_names.clone(),
+        coverage_stage: args.coverage_stage.clone(),
     };
     let verdict = check(&labels, &evals, &spec);
 
@@ -901,15 +1095,19 @@ pub async fn run(args: &Args) -> Result<Outcome> {
         bytes_source: bytes_source.into(),
         feature_map_hash: map_hash,
         program_hash,
-        layout_hash: layout.blake3.clone(),
+        layout_hash_declared: layout.blake3.clone(),
         layout_file_hash,
         captures_hash,
         trace_hash,
         feature_bytes_len: expected_len,
-        capture_count: evals.len(),
+        capture_count: evaluated_frame_count,
+        evaluated_frame_count,
+        labeled_frame_count: labels.len(),
         stage_names,
+        shaping_names,
+        ladder_rung_count,
         map_warning_count,
-        program_warnings: served_warnings,
+        program_warning_count: served_warnings.len(),
         properties: verdict
             .properties
             .iter()

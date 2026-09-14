@@ -17,7 +17,7 @@ layout_file_hash: blake3:eca9372c6bb3ec3d655d06cd8dd01a9ee06608254b3827dbc5a39fd
 feature_bytes_len: 27  (= Σ layout.ranges.len = LoadFeatureMapResponse.feature_bytes_len)
 stage_names:    ['capacity_upgrade', 'equipment_upgrade', 'first_boss', 'world1_boss', 'world1_clear']
 warnings:       map 0, program 0 (none)
-ladder_prefix:  score_ (no rung in this program; inert)
+ladder rungs: 0 (no stage_names entry starts with score_; see stage_names in the JSON files)
 ```
 
 Input hashes per trajectory (host index / trace JSONL, blake3 of file bytes):
@@ -63,7 +63,10 @@ engines produce identical evaluations on synthetic bundles.
   `score_progress_1k`) non-decreasing over every frame pair and strictly
   higher at `session-end` than at the first frame — **PROVEN**
   (property `progress_monotone_over_alive`; the shaping term takes 12
-  distinct values along the trajectory).
+  distinct values along the trajectory). The shaping sum
+  `10·score_d10k + score_d1k` wraps at 100,000 points, so monotonicity of
+  the score term is proven for scores below 100,000 (the recorded
+  trajectory never exceeds it).
 - `prune` fires on every labeled death / game-over frame and on no alive
   frame of the two negative trajectories, and on the main trajectory's
   in-level death windows — **PROVEN** (`prune_iff_label`, 0 violations).
@@ -89,6 +92,17 @@ timer `2c7d583145e038727e99add57e802deb69d0dd977bff31249ea20b51c800a113`).
 They contain hashes, the build string, counts, stage names and verdicts
 only. The private per-frame reports were written to `$PR/evidence/` and
 are not committed.
+
+Note: these three files were produced at build `b6662ad`, before the
+`trajeval` evidence schema gained `program_warning_count`,
+`layout_hash_declared`, `shaping_names`, `ladder_rung_count`,
+`labeled_frame_count` and `evaluated_frame_count`. The older keys these
+files carry instead — `layout_hash`, `program_warnings`, `capture_count` —
+remain readable: `layout_hash` deserializes into `layout_hash_declared` via
+a serde alias, `capture_count` is kept as a field in its own right, and the
+five fields these files lack default to `0` / empty rather than failing to
+parse (read the pre-rename files as-is; they are not re-run or edited to
+add the newer fields).
 
 ## Commands (paths replaced by their `$PR`-relative form)
 
